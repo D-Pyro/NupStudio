@@ -222,6 +222,139 @@ class LayoutTests(unittest.TestCase):
         update = next(pointer for _, kind, pointer, _ in toc.packages if kind == 1)
         self.assertIn("System/AddressTable", toc.files_below(update))
 
+    def pack(self) -> Path:
+        archive = self.root.parent / (self.root.name + ".nup")
+        self.addCleanup(archive.unlink, missing_ok=True)
+        core.pack_folder(self.root, archive)
+        return archive
+
+    def test_native_update_metadata_describes_program1(self):
+        for folder, title_id, build in (("exefs", 0x0100000000001000, b"L"),
+                                        ("program1/exefs", 0x0400000000001001, b"N")):
+            touch(self.root, f"updates/5/{folder}/main.npdm", npdm(title_id))
+            touch(self.root, f"updates/5/{folder}/main", b"NSO0" + bytes(0x3C) + build * 0x20)
+        update, = core._read_container(self.pack()).packages
+        fields = core._parse_metadata(update.metadata)
+        self.assertEqual(fields[1], npdm(0x0400000000001001))
+        self.assertEqual(fields[7], b"N" * 0x20)
+
+    def test_multi_program_base_uses_its_root_program(self):
+        touch(self.root, "base/exefs/main.npdm", npdm(0x0100000000001000))
+        touch(self.root, "base/exefs/first.bin")
+        touch(self.root, "base/program1/exefs/main.npdm", npdm(0x0100000000001001))
+        touch(self.root, "base/program1/romfs/second.bin")
+        touch(self.root, "updates/5/exefs/main")
+        toc = read_toc(self.pack())
+        self.assertEqual([p[0] for p in toc.packages], [0x0100000000001000] * 2)
+        self.assertEqual(toc.files_below(toc.packages[0][3]), {"main.npdm", "first.bin"})
+        self.assertEqual(toc.packages[0][2], 0xFFFFFFFF)
+
+    def test_empty_program1_exefs_falls_back_to_the_legacy_program(self):
+        touch(self.root, "updates/5/exefs/main")
+        touch(self.root, "updates/5/control/control.nacp", nacp_bytes("Legacy", "Pub", "1"))
+        (self.root / "updates/5/program1/exefs").mkdir(parents=True)
+        self.assertEqual(resolve_layout(self.root).kind, "legacy_update")
+        archive = self.pack()
+        toc = read_toc(archive)
+        self.assertEqual(toc.files_below(toc.packages[0][3]), {"main"})
+        update, = core._read_container(archive).packages
+        self.assertIn("control/control.nacp", {e.rel for e in update.entries})
+
+    def test_empty_patch_romfs_falls_back_to_the_next_populated_one(self):
+        pack = "dlc/0100000000001001/0"
+        touch(self.root, f"{pack}/base/program/0/romfs/base.bin")
+        (self.root / pack / "updates/3/program/0/romfs/empty").mkdir(parents=True)
+        toc = read_toc(self.pack())
+        self.assertEqual(toc.files_below(toc.packages[0][2]), {"base.bin"})
+        touch(self.root, f"{pack}/updates/2/program/0/romfs/patch.bin")
+        toc = read_toc(self.pack())
+        self.assertEqual(toc.files_below(toc.packages[0][2]), {"patch.bin"})
+
+    def test_metadata_edit_keeps_the_recorded_pointers(self):
+        touch(self.root, "base/exefs/main")
+        touch(self.root, "updates/5/exefs/legacy.bin")
+        touch(self.root, "updates/5/romfs/a/legacy.dat")
+        touch(self.root, "updates/5/program1/exefs/native.bin")
+        touch(self.root, "updates/5/program1/romfs/b/native.dat")
+        packages = core._make_build_packages(self.root)
+        ids = {e.rel: e.dir_id for e in packages[1].entries if e.is_dir}
+        # A container from another tool may point anywhere in the package, or nowhere.
+        for pointers, exefs, romfs in (
+            ((ids["exefs"], ids["program1/romfs"]), {"legacy.bin"}, {"b/native.dat"}),
+            ((ids["program1/exefs"], None), {"native.bin"}, set()),
+        ):
+            packages[1].pointers = pointers
+            archive = self.root.parent / (self.root.name + ".nup")
+            self.addCleanup(archive.unlink, missing_ok=True)
+            with tempfile.TemporaryDirectory() as stage:
+                core._prepare_entries(packages, 0, None, Path(stage))
+                core._write_container(packages, archive)
+            core.edit_metadata(archive, title="Renamed", package_index=1)
+            toc = read_toc(archive)
+            self.assertEqual(toc.files_below(toc.packages[1][3]), exefs)
+            self.assertEqual(toc.files_below(toc.packages[1][2]), romfs)
+
+    def test_update_folder_opened_directly_uses_its_native_title_and_metadata(self):
+        touch(self.root, "updates/5/exefs/main.npdm", npdm(0x0100000000001000))
+        touch(self.root, "updates/5/control/control.nacp", nacp_bytes("Legacy", "Legacy pub", "1"))
+        touch(self.root, "updates/5/program1/exefs/main.npdm", npdm(0x0400000000001001))
+        touch(self.root, "updates/5/program1/control/Acd_1/control.nacp",
+              nacp_bytes("Native", "", "2"))
+        folder = self.root / "updates/5"
+        info = core.inspect_folder(folder)
+        self.assertEqual(info["title_id"], "0400000000001001")
+        self.assertEqual((info["title"], info["publisher"], info["display_version"]),
+                         ("Native", "Legacy pub", "2"))
+        package, = core._make_build_packages(folder)
+        values = core._metadata_values(package.metadata)
+        self.assertEqual(package.title_id, 0x0400000000001001)
+        self.assertEqual((values["title"], values["publisher"], values["version"]),
+                         ("Native", "Legacy pub", "2"))
+        self.assertFalse(any(e.rel.startswith("control") for e in package.entries))
+
+    def test_multi_program_base_keeps_its_control_folder(self):
+        touch(self.root, "base/exefs/main")
+        touch(self.root, "base/program1/exefs/main")
+        touch(self.root, "base/control/control.nacp", nacp_bytes("Collection", "Pub", "1"))
+        package, = core._make_build_packages(self.root)
+        self.assertIn("control/control.nacp", {e.rel for e in package.entries})
+        self.assertEqual(core._metadata_values(package.metadata)["title"], "Collection")
+
+    def test_version_overrides_apply_or_are_refused(self):
+        touch(self.root, "base/exefs/main")
+        touch(self.root, "updates/5/exefs/main")
+        touch(self.root, "dlc/0100000000001001/3/romfs/a")
+        packages = core._make_build_packages(self.root, base_version="2", update_version="77")
+        self.assertEqual([p.version for p in packages], [2, 77, 3])
+        touch(self.root, "updates/6/exefs/main")
+        with self.assertRaisesRegex(core.NupError, "exactly one update"):
+            core._make_build_packages(self.root, update_version="77")
+        with self.assertRaisesRegex(core.NupError, "no base package"):
+            core._make_build_packages(self.root / "updates/5", base_version="1")
+        dlc, = core._make_build_packages(self.root / "dlc/0100000000001001/3", update_version="8")
+        self.assertEqual(dlc.version, 8)
+
+    def test_out_of_range_version_folder_is_reported(self):
+        touch(self.root, "updates/4294967296/exefs/main")
+        for action in (core.inspect_folder, core._make_build_packages):
+            for folder in (self.root, self.root / "updates/4294967296"):
+                with self.assertRaisesRegex(core.NupError, "out of range"):
+                    action(folder)
+
+    def test_output_inside_the_package_is_not_packed_into_itself(self):
+        touch(self.root, "exefs/main")
+        touch(self.root, "other.nup", b"NUP\x01 kept")
+        archive = self.root / "out.nup"
+        touch(self.root, "out.nup.nupstudio.tmp")
+        for _ in range(2):
+            core.pack_folder(self.root, archive)
+            package, = core._read_container(archive).packages
+            self.assertEqual({e.rel for e in package.entries if not e.is_dir},
+                             {"exefs/main", "other.nup"})
+        with self.assertRaisesRegex(core.NupError, "overwrite a file being packed"):
+            core.pack_folder(self.root, self.root / "exefs/main")
+        self.assertEqual((self.root / "exefs/main").read_bytes(), b"x")
+
 
 def read_toc(archive: Path) -> SimpleNamespace:
     data = archive.read_bytes()

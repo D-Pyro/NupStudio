@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import struct
 import tempfile
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QThread, Qt, Signal, Slot
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -28,35 +31,47 @@ import zstandard
 
 from .core import (
     NupError,
-    edit_metadata,
+    OperationCancelled,
+    edit_packages,
     extract_nup,
     inspect_folder,
     inspect_nup,
     pack_folder,
+    verify_nup,
 )
 from .lookup import LookupPanel
 
 
 class OperationWorker(QThread):
     progress = Signal(int, str)
-    completed = Signal()
+    completed = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, operation: Callable, arguments: dict):
         super().__init__()
         self.operation = operation
         self.arguments = arguments
+        self.cancel_requested = False
+
+    def cancel(self) -> None:
+        self.cancel_requested = True
+
+    def _report(self, percent: int, message: str) -> None:
+        # At 100% the work is done, so finishing is both faster and what really happened.
+        if self.cancel_requested and percent < 100:
+            raise OperationCancelled("The operation was cancelled.")
+        self.progress.emit(percent, message)
 
     def run(self) -> None:
         try:
-            self.operation(
-                **self.arguments,
-                progress=lambda percent, message: self.progress.emit(percent, message),
-            )
+            result = self.operation(**self.arguments, progress=self._report)
+        except OperationCancelled:
+            self.cancelled.emit()
         except (NupError, OSError, ValueError, struct.error, zstandard.ZstdError) as exc:
             self.failed.emit(str(exc))
         else:
-            self.completed.emit()
+            self.completed.emit(result)
 
 
 class FolderInspectionWorker(QThread):
@@ -146,6 +161,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._scroll_page(self.edit_page), "Metadata")
         self.tabs.addTab(self._scroll_page(self.extract_page), "Extract")
         self.setCentralWidget(self.tabs)
+        self.cancel_action = QPushButton("Cancel")
+        self.cancel_action.clicked.connect(self._cancel_operation)
+        self.cancel_action.hide()
+        self.statusBar().addPermanentWidget(self.cancel_action)
         self.statusBar().showMessage("Ready")
 
     @staticmethod
@@ -170,7 +189,9 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         self.pack_instruction = QLabel(
-            "Select a package folder, or a dump root containing base, updates, or DLC packages."
+            "Select a package folder, or a dump root containing base, updates, or DLC packages. "
+            "Details you leave as detected stay separate for each package; "
+            "details you change apply to every package they fit."
         )
         self.pack_instruction.setWordWrap(True)
         layout.addWidget(self.pack_instruction)
@@ -180,6 +201,9 @@ class MainWindow(QMainWindow):
         self.pack_source.button.clicked.connect(self._choose_pack_source)
         self.pack_source.edit.editingFinished.connect(self._load_pack_fields)
         self._autofilled_pack_fields: dict[str, str] = {}
+        # Values shown as a preview of the scan. Until changed they are not sent as overrides,
+        # because each package has its own.
+        self._detected_pack_values: dict[str, str] = {}
         self._last_pack_source = ""
         self.pack_output = PathRow("Save as…")
         self.pack_output.button.clicked.connect(
@@ -237,7 +261,7 @@ class MainWindow(QMainWindow):
         self._configure_form(form)
         self.edit_source = PathRow("Open…")
         self.edit_source.button.clicked.connect(self._choose_edit_source)
-        self.edit_source.edit.editingFinished.connect(self._load_edit_fields)
+        self.edit_source.edit.editingFinished.connect(self._edit_source_finished)
         self.edit_output = PathRow("Save as…")
         self.edit_output.button.clicked.connect(lambda: self._choose_save_file(self.edit_output.edit))
         self.edit_package = QComboBox()
@@ -245,6 +269,8 @@ class MainWindow(QMainWindow):
         self.edit_package_label = QLabel("Package")
         self._edit_packages: list[dict] = []
         self._edit_package_drafts: dict[int, dict[str, str]] = {}
+        self._loaded_edit_values: dict[int, dict[str, str]] = {}
+        self._loaded_edit_source = ""
         self._active_edit_package: int | None = None
         self.edit_title_id = QLineEdit()
         self.edit_title = QLineEdit()
@@ -301,7 +327,7 @@ class MainWindow(QMainWindow):
         self.extract_source = PathRow("Open…")
         self.extract_source.button.clicked.connect(self._choose_extract_source)
         self.extract_source.edit.editingFinished.connect(
-            lambda: self._load_extract_summary(self.extract_source.edit.text())
+            self._extract_source_finished
         )
         self.extract_output = PathRow("Browse…")
         self.extract_output.button.clicked.connect(
@@ -309,15 +335,28 @@ class MainWindow(QMainWindow):
         )
         self._field(form, "NUP file", self.extract_source)
         self._field(form, "Output folder", self.extract_output)
+        self._loaded_extract_source = ""
+        self.extract_packages = QListWidget()
+        self.extract_packages.setMaximumHeight(130)
+        self.extract_contents = QComboBox()
+        self.extract_contents.addItem("Everything", "")
+        self.extract_contents.addItem("Program files only (exefs)", "exefs")
+        self.extract_contents.addItem("Game assets only (romfs)", "romfs")
+        self._field(form, "Packages", self.extract_packages)
+        self._field(form, "Contents", self.extract_contents)
         layout.addLayout(form)
         self.extract_instruction = QLabel(
-            "All packages are extracted, preserving base/, updates/, and dlc/ folder structure."
+            "Checked packages are extracted, preserving base/, updates/, and dlc/ folder structure. "
+            "Verify checks every file in the NUP without extracting it."
         )
         self.extract_instruction.setWordWrap(True)
         layout.addWidget(self.extract_instruction)
         self.extract_action = QPushButton("Extract files")
         self.extract_action.clicked.connect(self._start_extract)
         layout.addWidget(self.extract_action)
+        self.verify_action = QPushButton("Verify NUP")
+        self.verify_action.clicked.connect(self._start_verify)
+        layout.addWidget(self.verify_action)
         layout.addStretch(1)
         return page
 
@@ -328,12 +367,13 @@ class MainWindow(QMainWindow):
             target.setText(folder)
 
     @staticmethod
-    def _choose_nup(target: QLineEdit) -> None:
+    def _choose_nup(target: QLineEdit) -> bool:
         path, _ = QFileDialog.getOpenFileName(
             None, "Select NUP file", target.text(), "NUP containers (*.nup);;All files (*)"
         )
         if path:
             target.setText(path)
+        return bool(path)
 
     @staticmethod
     def _choose_save_file(target: QLineEdit) -> None:
@@ -354,14 +394,23 @@ class MainWindow(QMainWindow):
             target.setText(path)
 
     def _choose_edit_source(self) -> None:
-        self._choose_nup(self.edit_source.edit)
-        if self.edit_source.edit.text():
+        if self._choose_nup(self.edit_source.edit):
+            self._load_edit_fields()
+
+    def _edit_source_finished(self) -> None:
+        # Also emitted when the field only loses focus; reloading then would drop unsaved edits.
+        if self.edit_source.edit.text().strip() != self._loaded_edit_source:
             self._load_edit_fields()
 
     def _choose_extract_source(self) -> None:
-        self._choose_nup(self.extract_source.edit)
-        if self.extract_source.edit.text():
+        if self._choose_nup(self.extract_source.edit):
             self._load_extract_summary(self.extract_source.edit.text())
+
+    def _extract_source_finished(self) -> None:
+        # Losing focus alone must not reset the package selection.
+        path = self.extract_source.edit.text()
+        if path.strip() != self._loaded_extract_source:
+            self._load_extract_summary(path)
 
     def _preview_pack_icon(self, path: str) -> None:
         data = self._image_as_png(path)
@@ -375,6 +424,8 @@ class MainWindow(QMainWindow):
         self.edit_icon_preview.set_image_data(self._embedded_icon)
 
     def _load_extract_summary(self, path: str) -> None:
+        self.extract_packages.clear()
+        self._loaded_extract_source = ""
         if not path.strip():
             self.extract_summary.setText("Select a NUP file to view package and compression details.")
             return
@@ -383,7 +434,13 @@ class MainWindow(QMainWindow):
         except (NupError, OSError) as exc:
             self.extract_summary.setText(f"Package details unavailable: {exc}")
             return
+        self._loaded_extract_source = path.strip()
         self.extract_summary.setText(self._format_package_summary(details["packages"]))
+        for package in details["packages"]:
+            item = QListWidgetItem(self._edit_package_label(package))
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.extract_packages.addItem(item)
 
     @staticmethod
     def _format_size(value: int) -> str:
@@ -459,6 +516,7 @@ class MainWindow(QMainWindow):
             if widget.text() == previous:
                 widget.clear()
         self._autofilled_pack_fields.clear()
+        self._detected_pack_values.clear()
         if self._pack_lookup_icon and self.pack_icon.edit.text() == self._pack_lookup_icon:
             self.pack_icon.edit.clear()
         self._pack_lookup_icon = ""
@@ -487,17 +545,19 @@ class MainWindow(QMainWindow):
             if value and not widget.text():
                 widget.setText(value)
                 self._autofilled_pack_fields[key] = value
+                self._detected_pack_values[key] = widget.text()
         icon_file = detected.get("icon_file", "")
         if icon_file and not self.pack_icon.edit.text().strip():
             self.pack_icon.edit.setText(icon_file)
             self._pack_lookup_icon = icon_file
+            self._detected_pack_values["icon_path"] = icon_file
         kinds = detected.get("package_kinds", "").split(",")
         self._pack_lookup_fields = {"title", "publisher", "display_version"}
         if any(kind in ("0", "1") for kind in kinds):
             self._pack_lookup_fields.add("title_id")
         if "0" in kinds:
             self._pack_lookup_fields.add("base_version")
-        if detected.get("package_count") == "1" and kinds[0] in ("1", "2"):
+        if kinds.count("1") == 1 or kinds == ["2"]:
             self._pack_lookup_fields.add("update_version")
         self.pack_lookup.reset(self.pack_title_id.text().strip())
         if not any(detected.get(key) for key in ("title", "publisher", "display_version")):
@@ -517,6 +577,8 @@ class MainWindow(QMainWindow):
         self._embedded_icon = b""
         self._edit_packages = []
         self._edit_package_drafts.clear()
+        self._loaded_edit_values.clear()
+        self._loaded_edit_source = ""
         self._active_edit_package = None
         self.edit_package.blockSignals(True)
         self.edit_package.clear()
@@ -542,6 +604,7 @@ class MainWindow(QMainWindow):
             self.edit_package.blockSignals(False)
             return
 
+        self._loaded_edit_source = path
         self._edit_packages = summary["packages"]
         for package in self._edit_packages:
             self.edit_package.addItem(self._edit_package_label(package))
@@ -596,6 +659,7 @@ class MainWindow(QMainWindow):
         }
         for key, value in values.items():
             widgets[key].setText(value)
+            self._detected_pack_values.pop(key, None)
             if key == "icon_path":
                 self._pack_lookup_icon = value
             else:
@@ -649,62 +713,109 @@ class MainWindow(QMainWindow):
         )
         self.edit_icon.edit.setText(values.get("icon_path", ""))
         self._preview_edit_icon(self.edit_icon.edit.text())
+        self._loaded_edit_values.setdefault(index, self._current_edit_values())
         self.edit_lookup.reset(self.edit_title_id.text().strip())
+
+    def _pack_overrides(self) -> dict[str, str]:
+        """Form values to force onto the packages; untouched detected values are left out."""
+        overrides = {
+            key: "" if value == self._detected_pack_values.get(key) else value
+            for key, value in self._current_pack_values().items()
+        }
+        for key in ("title_id", "base_version", "update_version", "icon_path"):
+            overrides[key] = overrides[key].strip()
+        return overrides
+
+    def _edited_packages(self) -> dict[int, dict[str, str]]:
+        """Values of every package changed since loading, or of the selected one if none was."""
+        index = self.edit_package.currentIndex()
+        current = {**self._edit_package_drafts, index: self._current_edit_values()}
+        changed = {key: values for key, values in current.items()
+                   if values != self._loaded_edit_values.get(key)}
+        edits = changed or {index: current[index]}
+        for values in edits.values():
+            for key in ("title_id", "base_version", "update_version", "icon_path"):
+                values[key] = values[key].strip()
+        return edits
 
     def _start_pack(self) -> None:
         self._run(self.pack_action, pack_folder, {
             "source": self.pack_source.edit.text(),
             "output": self.pack_output.edit.text(),
-            "title_id": self.pack_title_id.text().strip(),
-            "title": self.pack_title.text(),
-            "publisher": self.pack_publisher.text(),
-            "base_version": self.pack_base_version.text().strip(),
-            "update_version": self.pack_update_version.text().strip(),
-            "display_version": self.pack_display_version.text(),
-            "icon_path": self.pack_icon.edit.text().strip(),
+            **self._pack_overrides(),
             "compression_level": self.pack_compression.currentData(),
         }, required_paths=("source", "output"))
 
     def _start_edit(self) -> None:
-        self._run(self.edit_action, edit_metadata, {
+        self._run(self.edit_action, edit_packages, {
             "path": self.edit_source.edit.text(),
             "output": self.edit_output.edit.text() or None,
-            "title_id": self.edit_title_id.text().strip(),
-            "title": self.edit_title.text(),
-            "publisher": self.edit_publisher.text(),
-            "base_version": self.edit_base_version.text().strip(),
-            "update_version": self.edit_update_version.text().strip(),
-            "display_version": self.edit_display_version.text(),
-            "icon_path": self.edit_icon.edit.text().strip(),
-            "package_index": self.edit_package.currentIndex(),
+            "edits": self._edited_packages(),
         }, required_paths=("path",))
 
     def _start_extract(self) -> None:
+        count = self.extract_packages.count()
+        selected = [index for index in range(count)
+                    if self.extract_packages.item(index).checkState() == Qt.CheckState.Checked]
+        if count and not selected:
+            QMessageBox.warning(self, "No packages selected",
+                                "Check at least one package to extract.")
+            return
         self._run(self.extract_action, extract_nup, {
             "path": self.extract_source.edit.text(),
             "output": self.extract_output.edit.text(),
+            "packages": None if len(selected) == count else selected,
+            "subtree": self.extract_contents.currentData(),
         }, required_paths=("path", "output"))
+
+    def _start_verify(self) -> None:
+        self._run(self.verify_action, verify_nup, {
+            "path": self.extract_source.edit.text(),
+        }, required_paths=("path",))
+
+    def _cancel_operation(self) -> None:
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.cancel_action.setEnabled(False)
+            self.statusBar().showMessage("Cancelling…")
 
     def _run(self, button: QPushButton, operation: Callable, arguments: dict,
              *, required_paths: tuple[str, ...]) -> None:
         if self.worker and self.worker.isRunning():
             return
         if not all(str(arguments.get(key) or "").strip() for key in required_paths):
-            QMessageBox.warning(self, "Missing path", "Choose the required input and output paths.")
+            QMessageBox.warning(self, "Missing path", "Choose the required file and folder paths.")
             return
         button.setEnabled(False)
+        self.cancel_action.setEnabled(True)
+        self.cancel_action.show()
         self.statusBar().showMessage("Starting operation…")
         worker = OperationWorker(operation, arguments)
         self.worker = worker
         worker.progress.connect(
-            lambda percent, message: self.statusBar().showMessage(f"{percent}%  {message}")
+            lambda percent, message: None if worker.cancel_requested
+            else self.statusBar().showMessage(f"{percent}%  {message}")
         )
-        worker.completed.connect(lambda: self._operation_finished(button, None))
+        worker.completed.connect(lambda result: self._operation_finished(button, None, result))
+        worker.cancelled.connect(lambda: self._operation_cancelled(button))
         worker.failed.connect(lambda message: self._operation_finished(button, message))
         worker.start()
 
-    def _operation_finished(self, button: QPushButton, error: str | None) -> None:
+    def _operation_cancelled(self, button: QPushButton) -> None:
         button.setEnabled(True)
+        self.cancel_action.hide()
+        self.statusBar().showMessage("Operation cancelled")
+
+    def _refresh_extract_source(self, written: str) -> None:
+        """Reload the package list if the file it describes was just rewritten."""
+        loaded = self._loaded_extract_source
+        if loaded and Path(loaded).resolve() == Path(written).resolve():
+            self._load_extract_summary(loaded)
+
+    def _operation_finished(self, button: QPushButton, error: str | None,
+                            result: dict | None = None) -> None:
+        button.setEnabled(True)
+        self.cancel_action.hide()
         if error:
             self.statusBar().showMessage("Operation failed")
             QMessageBox.critical(self, "NUP operation failed", error)
@@ -715,7 +826,15 @@ class MainWindow(QMainWindow):
                 saved_path = arguments.get("output") or arguments["path"]
                 self.edit_source.edit.setText(saved_path)
                 self._load_edit_fields()
-            QMessageBox.information(self, "NupStudio", "Operation completed successfully.")
+                self._refresh_extract_source(saved_path)
+            elif button is self.pack_action and self.worker:
+                self._refresh_extract_source(self.worker.arguments["output"])
+            message = "Operation completed successfully."
+            if button is self.verify_action and result:
+                message = (f"No problems found in {result['files']:,} files "
+                           f"({self._format_size(result['bytes'])}) "
+                           f"across {result['packages']} package(s).")
+            QMessageBox.information(self, "NupStudio", message)
 
     def closeEvent(self, event) -> None:
         operation_running = self.worker is not None and self.worker.isRunning()
@@ -727,7 +846,7 @@ class MainWindow(QMainWindow):
         if operation_running or inspection_running or lookup_running:
             event.ignore()
             self.statusBar().showMessage(
-                "A background task is still running. Wait for it to finish before closing."
+                "A background task is still running. Wait for it to finish, or cancel it, before closing."
             )
             return
         self._lookup_temp.cleanup()

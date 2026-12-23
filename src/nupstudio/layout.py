@@ -56,6 +56,25 @@ def _child_dir(parent: Path, name: str) -> Path | None:
     return None
 
 
+def _has_files(directory: Path) -> bool:
+    """Whether a folder holds any packable file; incomplete dumps leave empty ones behind."""
+    try:
+        for child in directory.iterdir():
+            if child.name.casefold() == ".listing" or child.is_symlink():
+                continue
+            if child.is_file() or (child.is_dir() and _has_files(child)):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _native_exefs(update: Path) -> Path | None:
+    """Return the program1/exefs folder of an update if it holds a program."""
+    exefs = _first_dir(update, NATIVE_PROGRAM, "exefs")
+    return exefs if exefs and _has_files(exefs) else None
+
+
 def _update_dirs(workspace: Path) -> list[tuple[int, Path]]:
     updates = _child_dir(workspace, "updates")
     if not updates:
@@ -99,9 +118,9 @@ def resolve_layout(workspace: str | Path) -> EditionLayout | None:
     updates = _update_dirs(root)
 
     for version, update in updates:
-        program = _child_dir(update, NATIVE_PROGRAM)
-        exefs = _child_dir(program, "exefs") if program else None
-        if program and exefs:
+        exefs = _native_exefs(update)
+        if exefs:
+            program = exefs.parent
             control = _first_dir(program, "control", NATIVE_CONTROL)
             return EditionLayout(root, "native", exefs, version, control, program, dlc)
 
@@ -152,8 +171,7 @@ def legacy_exclusions(package_root: Path) -> frozenset[str]:
 
     The legacy control/ sibling must not be packed alongside the native footprint.
     """
-    program = _child_dir(package_root, NATIVE_PROGRAM)
-    if not (program and _child_dir(program, "exefs")):
+    if not _native_exefs(package_root):
         return frozenset()
     return frozenset(
         child.name.casefold() for name in LEGACY_NAMES

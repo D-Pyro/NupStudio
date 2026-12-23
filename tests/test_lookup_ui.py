@@ -8,13 +8,17 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QBuffer, QIODevice
+from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLabel
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QLabel, QMessageBox,
+)
 
 from nupstudio import core, ns2db
 from nupstudio.app import MainWindow
 from nupstudio.lookup import LookupPanel, ReviewDialog
+from test_core import nacp_bytes
+from test_layout import npdm, touch
 
 
 def wait_for(predicate):
@@ -208,7 +212,7 @@ class LookupUITests(unittest.TestCase):
             wait_for(lambda: not panel.workers)
             search.assert_called_with("titleid", "0123456789ABCDEF")
             self.assertIn("base_version", self.window._pack_lookup_fields)
-            self.assertNotIn("update_version", self.window._pack_lookup_fields)
+            self.assertIn("update_version", self.window._pack_lookup_fields)
             self.assertEqual(self.window.pack_title.text(), "")
             FakeReview.selection = {"title", "publisher", "base_version"}
             with patch("nupstudio.lookup.ReviewDialog", FakeReview), \
@@ -277,6 +281,146 @@ class LookupUITests(unittest.TestCase):
             self.assertEqual(packages[1]["metadata"]["publisher"], "Reviewed")
             self.assertEqual(packages[1]["version"], 9)
             self.assertEqual(packages[1]["icon_data"], png_bytes())
+
+    def run_operation(self, start):
+        with patch.object(QMessageBox, "information") as done, \
+                patch.object(QMessageBox, "critical") as failed:
+            start()
+            wait_for(lambda: done.called or failed.called)
+        self.assertFalse(failed.called, failed.call_args)
+
+    def make_dump(self, root):
+        dump = root / "dump"
+        touch(dump, "base/exefs/main.npdm", npdm(0x0100000000001000))
+        touch(dump, "base/control/control.nacp", nacp_bytes("Base", "Base pub", "1.0"))
+        touch(dump, "updates/5/program1/exefs/main.npdm", npdm(0x0400000000001001))
+        touch(dump, "updates/5/program1/control/Acd_1/control.nacp",
+              nacp_bytes("Native", "Native pub", "2.0"))
+        touch(dump, "updates/5/program1/control/Acd_1/icon_AmericanEnglish.dat", b"native icon")
+        touch(dump, "dlc/0100000000001001/0/control/control.nacp",
+              nacp_bytes("Add-on", "DLC pub", "9"))
+        return dump
+
+    def test_untouched_detected_details_stay_separate_for_each_package(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):
+            root = Path(temp).resolve()
+            nup = root / "out.nup"
+            self.window.pack_source.edit.setText(str(self.make_dump(root)))
+            self.window.pack_output.edit.setText(str(nup))
+            self.window._load_pack_fields()
+            wait_for(lambda: not self.window._pack_inspect_workers)
+            self.assertEqual(self.window.pack_title.text(), "Native")
+            self.run_operation(self.window._start_pack)
+            packages = core.inspect_nup(nup)["packages"]
+            self.assertEqual([p["title_id"] for p in packages],
+                             ["0100000000001000", "0400000000001001", "0100000000001001"])
+            self.assertEqual([p["metadata"]["title"] for p in packages],
+                             ["Base", "Native", "Add-on"])
+            self.assertEqual([p["metadata"]["version"] for p in packages], ["1.0", "2.0", "9"])
+            self.assertEqual([p["icon_data"] for p in packages], [b"", b"native icon", b""])
+
+            # What the user changes, or applies from NS2DB, is still an override.
+            self.window.pack_update_version.setText("77")
+            self.window._apply_lookup_pack_values({"title": "Native"})
+            self.run_operation(self.window._start_pack)
+            packages = core.inspect_nup(nup)["packages"]
+            self.assertEqual([p["version"] for p in packages], [0, 77, 0])
+            self.assertEqual([p["metadata"]["title"] for p in packages], ["Native"] * 3)
+            self.assertEqual(packages[0]["metadata"]["publisher"], "Base pub")
+
+    def test_extract_tab_selects_packages_and_verifies(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):
+            root = Path(temp).resolve()
+            nup = root / "test.nup"
+            core.pack_folder(self.make_dump(root), nup)
+            window = self.window
+            window.extract_source.edit.setText(str(nup))
+            window.extract_source.edit.editingFinished.emit()
+            self.assertEqual(window.extract_packages.count(), 3)
+            for index in (0, 2):
+                window.extract_packages.item(index).setCheckState(Qt.CheckState.Unchecked)
+            window.extract_source.edit.editingFinished.emit()
+            window.extract_output.edit.setText(str(root / "out"))
+            window.extract_contents.setCurrentIndex(window.extract_contents.findData("exefs"))
+            self.run_operation(window._start_extract)
+            self.assertEqual([p.relative_to(root / "out").as_posix()
+                              for p in (root / "out").rglob("*") if p.is_file()],
+                             ["updates/5/program1/exefs/main.npdm"])
+            window.extract_packages.item(1).setCheckState(Qt.CheckState.Unchecked)
+            with patch.object(QMessageBox, "warning") as warning:
+                window._start_extract()
+            warning.assert_called_once()
+            with patch.object(QMessageBox, "information") as done:
+                window._start_verify()
+                wait_for(lambda: done.called)
+            self.assertIn("No problems found", done.call_args.args[2])
+            wait_for(lambda: not window.worker.isRunning())
+
+            # Rewriting the listed file refreshes the list, so indices cannot go stale.
+            window.pack_source.edit.setText(str(root / "dump" / "base"))
+            window.pack_output.edit.setText(str(nup))
+            self.run_operation(window._start_pack)
+            self.assertEqual(window.extract_packages.count(), 1)
+
+    def test_cancel_button_stops_the_running_operation(self):
+        window = self.window
+        started = threading.Event()
+
+        def operation(progress):
+            while True:
+                progress(10, "working")
+                started.set()
+                time.sleep(0.002)
+
+        self.assertTrue(window.cancel_action.isHidden())
+        with patch.object(QMessageBox, "information") as done, \
+                patch.object(QMessageBox, "critical") as failed:
+            window._run(window.verify_action, operation, {}, required_paths=())
+            self.assertTrue(started.wait(2))
+            self.assertFalse(window.cancel_action.isHidden())
+            self.assertFalse(window.close())
+            window.cancel_action.click()
+            wait_for(lambda: not window.worker.isRunning() and window.cancel_action.isHidden())
+        done.assert_not_called()
+        failed.assert_not_called()
+        self.assertEqual(window.statusBar().currentMessage(), "Operation cancelled")
+        self.assertTrue(window.verify_action.isEnabled())
+
+    def test_saving_keeps_the_edits_of_every_package(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):
+            root = Path(temp).resolve()
+            nup = root / "test.nup"
+            core.pack_folder(self.make_dump(root), nup)
+            untouched = core._read_container(nup).packages[2].metadata
+            self.window.edit_source.edit.setText(str(nup))
+            self.window._load_edit_fields()
+            self.window.edit_title.setText("Edited base")
+            self.window.edit_package.setCurrentIndex(2)
+            self.window.edit_package.setCurrentIndex(1)
+            self.window.edit_title.setText("Edited update")
+            self.run_operation(self.window._start_edit)
+            packages = core.inspect_nup(nup)["packages"]
+            self.assertEqual([p["metadata"]["title"] for p in packages],
+                             ["Edited base", "Edited update", "Add-on"])
+            self.assertEqual(core._read_container(nup).packages[2].metadata, untouched)
+
+    def test_unsaved_edits_survive_leaving_the_file_field_and_a_cancelled_dialog(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):
+            root = Path(temp).resolve()
+            nup = root / "test.nup"
+            core.pack_folder(self.make_dump(root), nup)
+            source = self.window.edit_source.edit
+            source.setText(str(nup))
+            source.editingFinished.emit()
+            self.assertEqual(self.window.edit_title.text(), "Base")
+            self.window.edit_title.setText("Draft")
+            source.editingFinished.emit()
+            with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
+                self.window._choose_edit_source()
+            self.assertEqual(self.window.edit_title.text(), "Draft")
+            source.setText(str(root / "missing.nup"))
+            source.editingFinished.emit()
+            self.assertEqual(self.window.edit_title.text(), "")
 
 
 if __name__ == "__main__":

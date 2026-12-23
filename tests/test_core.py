@@ -16,6 +16,125 @@ def nacp_bytes(title="", publisher="", version=""):
     return bytes(data)
 
 
+class ContainerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.files = {
+            "base/exefs/main": b"base program" * 50,
+            "base/romfs/exefs/odd.bin": b"asset",
+            "base/romfs/empty.bin": b"",
+            "updates/5/exefs/main": b"legacy" * 50,
+            "updates/5/program1/exefs/main": b"native" * 50,
+            "updates/5/romfs/shared.bin": b"base program" * 50,
+            "dlc/0100000000001001/2/base/program/0/romfs/dlc.bin": b"dlc" * 50,
+        }
+        for rel, data in self.files.items():
+            path = self.root / "dump" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.nup = self.root / "test.nup"
+        core.pack_folder(self.root / "dump", self.nup, compression_level=3)
+        self.out = self.root / "new" / "out"
+
+    def extracted(self):
+        return {p.relative_to(self.out).as_posix(): p.read_bytes()
+                for p in self.out.rglob("*") if p.is_file()}
+
+    def expected(self, *prefixes):
+        return {rel: data for rel, data in self.files.items() if rel.startswith(prefixes)}
+
+    def test_extract_everything_or_a_selection(self):
+        core.extract_nup(self.nup, self.out)
+        self.assertEqual(self.extracted(), self.files)
+        for packages, subtree, prefixes in (
+            ([1], "", ("updates/",)),
+            ([2, 0], "", ("base/", "dlc/")),
+            (None, "exefs", ("base/exefs", "updates/5/exefs", "updates/5/program1/exefs")),
+            (None, "romfs", ("base/romfs", "updates/5/romfs", "dlc/")),
+            ([2], "romfs", ("dlc/",)),
+        ):
+            with self.subTest(packages=packages, subtree=subtree):
+                self.out = self.root / f"out-{packages}-{subtree}".replace(" ", "")
+                core.extract_nup(self.nup, self.out, packages=packages, subtree=subtree)
+                self.assertEqual(self.extracted(), self.expected(*prefixes))
+
+    def test_invalid_selection_creates_nothing(self):
+        for arguments in ({"packages": []}, {"packages": [3]}, {"packages": [-1]},
+                          {"subtree": "data"}, {"packages": [2], "subtree": "exefs"}):
+            with self.subTest(**arguments), self.assertRaises(core.NupError):
+                core.extract_nup(self.nup, self.out, **arguments)
+        self.assertFalse(self.out.parent.exists())
+
+    def test_verify_reports_every_damaged_file(self):
+        counts = core.verify_nup(self.nup)
+        self.assertEqual(counts, {"packages": 3, "files": len(self.files),
+                                  "bytes": sum(map(len, self.files.values()))})
+        entry = next(e for e in core._read_container(self.nup).packages[0].entries
+                     if e.rel == "exefs/main")
+        for level in (0, 3):
+            with self.subTest(level=level):
+                core.pack_folder(self.root / "dump", self.nup, compression_level=level)
+                entry = next(e for e in core._read_container(self.nup).packages[0].entries
+                             if e.rel == "exefs/main")
+                data = bytearray(self.nup.read_bytes())
+                data[entry.offset + entry.stored // 2] ^= 0xFF
+                self.nup.write_bytes(data)
+                with self.assertRaises(core.NupError) as raised:
+                    core.verify_nup(self.nup)
+                self.assertIn("2 damaged", str(raised.exception))
+                self.assertIn("base/exefs/main", str(raised.exception))
+                self.assertIn("updates/5/romfs/shared.bin", str(raised.exception))
+
+    def test_failed_extraction_does_not_replace_a_good_file(self):
+        core.pack_folder(self.root / "dump", self.nup)
+        entry = next(e for e in core._read_container(self.nup).packages[0].entries
+                     if e.rel == "exefs/main")
+        data = bytearray(self.nup.read_bytes())
+        data[entry.offset] ^= 0xFF
+        self.nup.write_bytes(data)
+        target = self.out / "base/exefs/main"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"good")
+        with self.assertRaisesRegex(core.NupError, "SHA-256"):
+            core.extract_nup(self.nup, self.out)
+        self.assertEqual(self.extracted(), {"base/exefs/main": b"good"})
+
+    def cancel_at(self, message):
+        def progress(_percent, text):
+            if message in text:
+                raise core.OperationCancelled("stop")
+        return progress
+
+    def test_cancelled_extraction_removes_only_what_it_created(self):
+        with self.assertRaises(core.OperationCancelled):
+            core.extract_nup(self.nup, self.out, self.cancel_at("dlc.bin"))
+        self.assertFalse(self.out.parent.exists())
+        keep = self.out / "updates" / "mine.txt"
+        keep.parent.mkdir(parents=True)
+        keep.write_bytes(b"mine")
+        with self.assertRaises(core.OperationCancelled):
+            core.extract_nup(self.nup, self.out, self.cancel_at("dlc.bin"))
+        self.assertEqual(self.extracted(), {"updates/mine.txt": b"mine"})
+        self.assertEqual([p.name for p in self.out.iterdir()], ["updates"])
+
+    def test_cancelled_pack_edit_and_verify_leave_the_archive_alone(self):
+        before = self.nup.read_bytes()
+        operations = (
+            ("Preparing", lambda p: core.pack_folder(self.root / "dump", self.nup,
+                                                     compression_level=3, progress=p)),
+            ("Writing", lambda p: core.pack_folder(self.root / "dump", self.nup, progress=p)),
+            ("Writing", lambda p: core.edit_metadata(self.nup, title="New", progress=p)),
+            ("Verifying", lambda p: core.verify_nup(self.nup, p)),
+        )
+        for message, operation in operations:
+            with self.subTest(message=message), self.assertRaises(core.OperationCancelled):
+                operation(self.cancel_at(message))
+            self.assertEqual(self.nup.read_bytes(), before)
+            self.assertEqual({p.name for p in self.root.iterdir()}, {"dump", "test.nup"})
+
+
 class CoreTests(unittest.TestCase):
     def test_nacp_rank_preferences_and_depth(self):
         def rank(path: str) -> tuple[int, int, str]:

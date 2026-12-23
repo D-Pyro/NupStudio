@@ -33,6 +33,10 @@ class NupError(Exception):
     """Raised when a NUP operation cannot be completed safely."""
 
 
+class OperationCancelled(NupError):
+    """Raised by a progress callback to stop the operation; unfinished output is removed."""
+
+
 @dataclass
 class Entry:
     name: str
@@ -60,6 +64,9 @@ class Package:
     metadata: bytes = b""
     root_dir: int = 0
     meta_offset: int = 0
+    # Local exefs/romfs directory ids read from an existing container (None: not set, -1: outside
+    # the package tree). Left as None when packing a folder, so they are inferred from the layout.
+    pointers: tuple[int | None, int | None] | None = None
 
 
 @dataclass
@@ -150,6 +157,7 @@ def _make_metadata(
     source_name: str | None = None,
     dump_files: Iterable[Entry] = (),
     selected_nacp: Entry | None = None,
+    package_kind: int = 0,
 ) -> bytes:
     additions: list[tuple[int, bytes]] = []
     for kind, value in ((5, title), (6, publisher), (4, version)):
@@ -165,6 +173,7 @@ def _make_metadata(
         additions.append((3, icon_data))
 
     dump_files = list(dump_files)
+    program = _boot_program(dump_files, package_kind)
     found_npdm = False
     found_build_id = False
     nacp_entry = selected_nacp
@@ -179,12 +188,12 @@ def _make_metadata(
         if entry.is_dir or not entry.source:
             continue
         key = entry.rel.casefold()
-        if key in ("exefs/main.npdm", "main.npdm") and not found_npdm:
+        if key in (f"{program}/main.npdm", "main.npdm") and not found_npdm:
             if entry.size > 64 * 1024 * 1024:
                 raise NupError("NPDM metadata larger than 64 MiB is not supported.")
             additions.append((1, entry.source.read_bytes()))
             found_npdm = True
-        elif key in ("exefs/main", "main") and not found_build_id and entry.size >= 0x60:
+        elif key in (f"{program}/main", "main") and not found_build_id and entry.size >= 0x60:
             with entry.source.open("rb") as source:
                 header = source.read(0x60)
             if header[:4] == b"NSO0" or header[0x10:0x14] == b"NRO0":
@@ -273,18 +282,35 @@ def _has_packable_files(path: Path) -> bool:
     return False
 
 
+def _excluded_names(root: Path) -> frozenset[str]:
+    """Top-level folders left out of a package; only updates have a legacy layer to drop."""
+    return legacy_exclusions(root) if _classify_package(root)[0] == 1 else frozenset()
+
+
+def _checked_versions(roots: list[Path]) -> list[Path]:
+    for root in roots:
+        version = _classify_package(root)[2]
+        if version > 0xFFFFFFFF:
+            raise NupError(
+                f"Version folder {root} is out of range: {version}. "
+                "Versions must be between 0 and 4,294,967,295."
+            )
+    return roots
+
+
 def _find_packages(
     source: Path,
     *,
     require_packable_files: bool = True,
     scanned_entries: dict[Path, list[Entry]] | None = None,
+    output: Path | None = None,
 ) -> list[Path]:
     def is_packable(path: Path) -> bool:
         if not require_packable_files:
             return True
         if scanned_entries is None:
             return _has_packable_files(path)
-        entries = _scan_package(path, 0, skip_top=legacy_exclusions(path))
+        entries = _scan_package(path, 0, skip_top=_excluded_names(path), output=output)
         if any(not entry.is_dir for entry in entries):
             scanned_entries[path] = entries
             return True
@@ -293,7 +319,7 @@ def _find_packages(
     if not source.is_dir():
         raise NupError("Select an existing package folder or dump root.")
     if _is_package(source) and is_packable(source):
-        return [source]
+        return _checked_versions([source])
     found: list[Path] = []
     pending = [(source, 0)]
     while pending:
@@ -325,13 +351,26 @@ def _find_packages(
     if len(base_packages) > 1:
         base_paths = "\n  • ".join(p.relative_to(source).as_posix() for p in base_packages)
         raise NupError(f"A NUP container can contain at most one base package, but found {len(base_packages)}:\n  • {base_paths}")
-    return found
+    return _checked_versions(found)
 
 
-def _npdm_title_id(entries: list[Entry]) -> int:
-    # A cross-generation package boots program1; its legacy exefs/ is the Switch 1 program.
-    for wanted in ("program1/exefs/main.npdm", "exefs/main.npdm"):
-        title_id = _npdm_title_id_at(entries, wanted)
+def _boot_program(entries: Iterable[Entry], kind: int) -> str:
+    """Return the folder of the program a package boots, ignoring folders without files.
+
+    A cross-generation update boots program1; its legacy exefs/ is the Switch 1 program. Elsewhere
+    program1 is a secondary program, used only when there is no root exefs/.
+    """
+    folders = {
+        "/".join(parts[:-1][:2 if parts[0] == "program1" else 1])
+        for parts in (entry.rel.casefold().split("/") for entry in entries if not entry.is_dir)
+    }
+    order = ("program1/exefs", "exefs") if kind == 1 else ("exefs", "program1/exefs")
+    return next((folder for folder in order if folder in folders), "exefs")
+
+
+def _npdm_title_id(entries: list[Entry], kind: int = 0) -> int:
+    for folder in dict.fromkeys((_boot_program(entries, kind), "exefs")):
+        title_id = _npdm_title_id_at(entries, f"{folder}/main.npdm")
         if title_id:
             return title_id
     return 0
@@ -428,7 +467,7 @@ def _metadata_entries(root: Path) -> list[Entry]:
             folded = name.casefold()
             rel = (relative / name).as_posix()
             if not (
-                rel.casefold() == "exefs/main.npdm"
+                rel.casefold() in ("exefs/main.npdm", "program1/exefs/main.npdm")
                 or folded == "control.nacp"
                 or (folded.startswith("icon_") and folded.endswith(".dat"))
             ):
@@ -491,8 +530,41 @@ def _layout_metadata(layout: EditionLayout) -> tuple[dict[str, str], Entry | Non
     return _collect_metadata(groups)
 
 
+def _is_previous_output(path: Path, output: Path) -> bool:
+    """Whether a source file is an earlier archive (or its partial copy) at the output path."""
+    if path == _temporary_output(output):
+        return True
+    if path != output:
+        return False
+    try:
+        with path.open("rb") as archive:
+            magic = archive.read(4)
+    except OSError as exc:
+        raise NupError(f"Cannot inspect output file {path}: {exc}") from exc
+    if magic != b"NUP\x01":
+        raise NupError(f"The output would overwrite a file being packed: {path}")
+    return True
+
+
+def _temporary_output(output: Path) -> Path:
+    return output.with_name(output.name + ".nupstudio.tmp")
+
+
+def _metadata_groups(root: Path, packed: list[Entry] | None = None) -> list[list[Entry]]:
+    """Metadata sources of one package: its packed files, then any legacy layer left out."""
+    excluded = _excluded_names(root)
+    if packed is not None and not excluded:
+        return [packed]
+    entries = _metadata_entries(root)
+    if packed is None:
+        packed = [entry for entry in entries
+                  if entry.rel.split("/", 1)[0].casefold() not in excluded]
+    return [packed, entries] if excluded else [packed]
+
+
 def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
-                  skip_top: frozenset[str] = frozenset()) -> list[Entry]:
+                  skip_top: frozenset[str] = frozenset(),
+                  output: Path | None = None) -> list[Entry]:
     entries: list[Entry] = []
     dir_ids: dict[Path, int] = {root: root_dir}
     next_dir_id = root_dir + 1
@@ -510,6 +582,8 @@ def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
                 continue
             is_dir = child.is_dir()
             if not is_dir and not child.is_file():
+                continue
+            if output is not None and not is_dir and _is_previous_output(child, output):
                 continue
             rel = relative / child.name
             entry = Entry(child.name, dir_ids[directory], is_dir, rel.as_posix(),
@@ -540,9 +614,18 @@ def _make_build_packages(
     icon_path: str = "",
     base_version: str = "",
     update_version: str = "",
+    output: Path | None = None,
 ) -> list[Package]:
     scanned_entries: dict[Path, list[Entry]] = {}
-    roots = _find_packages(source, scanned_entries=scanned_entries)
+    roots = _find_packages(source, scanned_entries=scanned_entries, output=output)
+    kinds = [_classify_package(root)[0] for root in roots]
+    if base_version and 0 not in kinds:
+        raise NupError("The base version cannot be set: there is no base package to pack.")
+    if update_version and kinds.count(1) != 1 and kinds != [2]:
+        raise NupError(
+            "The update version can only be set when packing exactly one update or a single DLC. "
+            f"This folder has {kinds.count(1)} updates; rename the version folders instead."
+        )
     layout = resolve_layout(source)
     packages: list[Package] = []
     base_title_id = 0
@@ -553,16 +636,16 @@ def _make_build_packages(
             entry.parent += index
             if entry.is_dir:
                 entry.dir_id += index
-        detected_id = dlc_id or _npdm_title_id(entries)
+        detected_id = dlc_id or _npdm_title_id(entries, kind)
         if (layout and layout.kind in ("native", "legacy_update")
                 and root == (layout.native_root.parent if layout.native_root else layout.exefs.parent)):
             nacp, selected_nacp, selected_icon = _layout_metadata(layout)
         else:
-            nacp, selected_nacp, selected_icon = _collect_metadata([entries])
+            nacp, selected_nacp, selected_icon = _collect_metadata(_metadata_groups(root, entries))
         if title_id and kind != 2:
             detected_id = _parse_uint(title_id, base=16, limit=0xFFFFFFFFFFFFFFFF)
         override_version = base_version if kind == 0 else update_version
-        if override_version and (kind == 0 or len(roots) == 1):
+        if override_version and (kind != 2 or len(roots) == 1):
             version = _parse_uint(override_version, base=0)
         if kind == 0:
             base_title_id = detected_id
@@ -576,6 +659,7 @@ def _make_build_packages(
             source_name=root.name,
             dump_files=entries,
             selected_nacp=selected_nacp,
+            package_kind=kind,
         )
         packages.append(Package(detected_id, version, kind, 0, entries, metadata, index))
     if not any(package.kind == 0 for package in packages):
@@ -597,9 +681,8 @@ def inspect_folder(source: str | Path) -> dict[str, str]:
     )
     root = base_root or roots[0]
     kind, dlc_id, version = _classify_package(root)
-    entries_by_root = {candidate: _metadata_entries(candidate) for candidate in roots}
-    entries = entries_by_root[root]
-    detected_id = dlc_id or _npdm_title_id(entries)
+    entries = _metadata_entries(root)
+    detected_id = dlc_id or _npdm_title_id(entries, kind)
     layout = resolve_layout(source_path)
     metadata_roots = ([base_root] if base_root else []) + [
         candidate for candidate in roots
@@ -607,16 +690,17 @@ def inspect_folder(source: str | Path) -> dict[str, str]:
     ]
     if not metadata_roots:
         metadata_roots = roots
-    nacp, _, icon = _collect_metadata(entries_by_root[candidate] for candidate in metadata_roots)
-    if layout:
-        if layout.exefs:
-            npdm = layout.exefs / "main.npdm"
-            if npdm.is_file():
-                detected_id = _npdm_title_id(
-                    [Entry("main.npdm", 0, False, "exefs/main.npdm", source=npdm)]
-                ) or detected_id
-        if layout.kind in ("native", "legacy_update"):
-            nacp, _, icon = _layout_metadata(layout)
+    nacp, _, icon = _collect_metadata(
+        group for candidate in metadata_roots for group in _metadata_groups(candidate)
+    )
+    # A root or base layout is the package inspected above, which already chose its boot program.
+    if layout and layout.kind in ("native", "legacy_update"):
+        npdm = layout.exefs / "main.npdm"
+        if npdm.is_file():
+            detected_id = _npdm_title_id(
+                [Entry("main.npdm", 0, False, "exefs/main.npdm", source=npdm)]
+            ) or detected_id
+        nacp, _, icon = _layout_metadata(layout)
     update_versions = [
         _classify_package(candidate)[2]
         for candidate in roots
@@ -716,21 +800,31 @@ def _nested_addon_romfs(package: Package) -> int | None:
 
     Switch 2 Edition upgrade packs are dumped as <version>/base/program/0/romfs with patches in
     <version>/updates/<patch>/program/0/romfs. Each patch holds the full patched RomFS, so the
-    newest numbered one wins over the base. Returns None when neither exists.
+    newest numbered one wins over the base. Folders without files, such as those left by an
+    incomplete dump, are skipped. Returns None when no RomFS remains.
     """
     children: dict[tuple[int, str], int] = {}
+    parents: dict[int, int] = {}
     for entry in package.entries:
         if entry.is_dir:
             children[(entry.parent, entry.name.casefold())] = entry.dir_id
+            parents[entry.dir_id] = entry.parent
+    populated: set[int] = set()
+    for entry in package.entries:
+        current = None if entry.is_dir else entry.parent
+        while current is not None and current not in populated:
+            populated.add(current)
+            current = parents.get(current)
 
     def child(parent: int | None, name: str) -> int | None:
         return None if parent is None else children.get((parent, name))
 
     def program_romfs(folder: int | None) -> int | None:
         direct = child(folder, "romfs")
-        if direct is not None:
+        if direct in populated:
             return direct
-        return child(child(child(folder, "program"), "0"), "romfs")
+        nested = child(child(child(folder, "program"), "0"), "romfs")
+        return nested if nested in populated else None
 
     updates = child(package.root_dir, "updates")
     if updates is not None:
@@ -744,6 +838,32 @@ def _nested_addon_romfs(package: Package) -> int | None:
             if found is not None:
                 return found
     return program_romfs(child(package.root_dir, "base"))
+
+
+def _infer_pointers(package: Package) -> tuple[int | None, int | None]:
+    """Choose the local exefs and romfs directory ids of a package built from a folder."""
+    top: dict[str, int] = {}
+    for entry in package.entries:
+        if entry.is_dir and entry.parent == package.root_dir:
+            top[entry.name.casefold()] = entry.dir_id
+    exefs, romfs = top.get("exefs"), top.get("romfs")
+    native: dict[str, int] = {}
+    if "program1" in top:
+        for entry in package.entries:
+            if entry.is_dir and entry.parent == top["program1"]:
+                native[entry.name.casefold()] = entry.dir_id
+    # Without recording program1/exefs the loader would boot the legacy program of a consolidated
+    # cross-generation update instead. A packed legacy exefs/ next to it is the Switch 1 program
+    # (program index 0), found by loaders from the folder structure.
+    if _boot_program(package.entries, package.kind) == "program1/exefs":
+        exefs = native.get("exefs")
+        if romfs is None:
+            romfs = native.get("romfs")
+    elif exefs is None and romfs is None:
+        romfs = native.get("romfs")
+    if package.kind == 2 and romfs is None:
+        romfs = _nested_addon_romfs(package)
+    return exefs, romfs
 
 
 def _build_toc(packages: list[Package]) -> bytes:
@@ -825,30 +945,12 @@ def _build_toc(packages: list[Package]) -> bytes:
                      strings_offset, len(string_pool), 0)
     for index, package in enumerate(packages):
         offset = package_offset + index * PACKAGE_SIZE
-        exefs = romfs = 0xFFFFFFFF
-        program1 = None
-        for entry in package.entries:
-            if entry.is_dir and entry.parent == package.root_dir:
-                if entry.name.casefold() == "exefs":
-                    exefs = local_to_global[index][entry.dir_id]
-                elif entry.name.casefold() == "romfs":
-                    romfs = local_to_global[index][entry.dir_id]
-                elif entry.name.casefold() == "program1":
-                    program1 = entry.dir_id
-        # A consolidated cross-generation package boots program1/exefs; without recording it the
-        # loader would boot the legacy program instead. A packed legacy exefs/ next to it is the
-        # Switch 1 program (program index 0), found by loaders from the folder structure.
-        if program1 is not None:
-            for entry in package.entries:
-                if entry.is_dir and entry.parent == program1:
-                    if entry.name.casefold() == "exefs":
-                        exefs = local_to_global[index][entry.dir_id]
-                    elif entry.name.casefold() == "romfs" and romfs == 0xFFFFFFFF:
-                        romfs = local_to_global[index][entry.dir_id]
-        if package.kind == 2 and romfs == 0xFFFFFFFF:
-            nested = _nested_addon_romfs(package)
-            if nested is not None:
-                romfs = local_to_global[index][nested]
+        # A rewritten container keeps its own pointers; only a new package has them inferred.
+        global_ids = {None: 0xFFFFFFFF, **local_to_global[index]}
+        exefs, romfs = (global_ids.get(pointer)
+                        for pointer in package.pointers or _infer_pointers(package))
+        if exefs is None or romfs is None:
+            raise NupError("A package's exefs or romfs pointer is outside its own folder tree.")
         struct.pack_into("<QIIIIBB", toc, offset, package.title_id, index, exefs, romfs,
                          package.version, package.kind, package.flags)
         struct.pack_into("<Q I", toc, offset + 32, package.meta_offset, len(package.metadata))
@@ -922,7 +1024,7 @@ def _write_container(
     )
     header[80:96] = hashlib.sha256(uuid_data).digest()[:16]
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(output.name + ".nupstudio.tmp")
+    temporary = _temporary_output(output)
     try:
         with temporary.open("wb") as destination:
             destination.write(header)
@@ -1034,7 +1136,7 @@ def pack_folder(
     source_path, output_path = Path(source).resolve(), Path(output).resolve()
     packages = _make_build_packages(source_path, title_id, title, publisher,
                                     display_version, icon_path, base_version,
-                                    update_version)
+                                    update_version, output_path)
     try:
         ensure_no_legacy_overwrite(packages)
     except LayoutError as exc:
@@ -1091,6 +1193,7 @@ def _read_container(path: str | Path) -> Container:
             packages: list[Package] = []
             package_uuid = bytearray()
             metadata_ranges: list[tuple[int, int]] = []
+            raw_pointers: list[tuple[int, int]] = []
             base_count = update_count = 0
             for index in range(package_count):
                 offset = package_offset + index * PACKAGE_SIZE
@@ -1119,6 +1222,7 @@ def _read_container(path: str | Path) -> Container:
                     metadata = b""
                 packages.append(Package(title_id, package_version, kind, flags,
                                          metadata=metadata, root_dir=root_dir))
+                raw_pointers.append((exefs, romfs))
                 package_uuid.extend(struct.pack("<QI B", title_id, package_version, kind))
                 if kind == 0:
                     base_count += 1
@@ -1223,8 +1327,9 @@ def _read_container(path: str | Path) -> Container:
 
             all_extents: list[tuple[int, int, int, int, bytes]] = []
             all_visited_dirs: set[int] = set()
-            for package in packages:
+            for package, raw_pointer in zip(packages, raw_pointers):
                 next_local_id = package.root_dir + 1
+                local_ids = {package.root_dir: package.root_dir}
                 stack = [(package.root_dir, "", package.root_dir)]
                 while stack:
                     dir_id, prefix, local_parent = stack.pop()
@@ -1244,6 +1349,7 @@ def _read_container(path: str | Path) -> Container:
                         if is_dir:
                             local_id = next_local_id
                             next_local_id += 1
+                            local_ids[item_index] = local_id
                             package.entries.append(Entry(
                                 name, local_parent, True, relative,
                                 dir_id=local_id,
@@ -1259,6 +1365,9 @@ def _read_container(path: str | Path) -> Container:
                             if stored:
                                 all_extents.append((extent, extent + stored, file_size, codec, digest))
                     stack.extend(reversed(directory_children))
+                exefs, romfs = (None if pointer == 0xFFFFFFFF else local_ids.get(pointer, -1)
+                                for pointer in raw_pointer)
+                package.pointers = (exefs, romfs)
             if len(all_visited_dirs) != dir_count:
                 raise NupError("Package trees contain unreachable directories.")
             metadata_ranges.sort()
@@ -1323,64 +1432,198 @@ def _output_root(output: Path, package: Package) -> Path:
     raise NupError(f"Unsupported package kind: {package.kind}.")
 
 
-def extract_nup(path: str | Path, output: str | Path,
-                progress: Progress | None = None) -> None:
+def _entry_chunks(archive, entry: Entry) -> Iterable[bytes]:
+    """Yield the decoded content of a stored file."""
+    archive.seek(entry.offset)
+    reader = _LimitedReader(archive, entry.stored)
+    if entry.codec == 0:
+        while chunk := reader.read(1024 * 1024):
+            yield chunk
+        return
+    written = 0
+    try:
+        with zstandard.ZstdDecompressor().stream_reader(reader) as decoded:
+            while chunk := decoded.read(min(1024 * 1024, entry.size - written + 1)):
+                written += len(chunk)
+                if written > entry.size:
+                    raise NupError(f"Decompressed file exceeds its declared size: {entry.rel}")
+                yield chunk
+    except zstandard.ZstdError as exc:
+        raise NupError(f"Cannot decompress {entry.rel}: {exc}") from exc
+
+
+def _package_label(package: Package) -> str:
+    return _output_root(Path(), package).as_posix()
+
+
+def verify_nup(path: str | Path, progress: Progress | None = None) -> dict[str, int]:
+    """Check the structure of a container and the SHA-256 of every file without extracting it.
+
+    Raises NupError listing the damaged files; returns package, file, and byte counts otherwise.
+    """
     container = _read_container(path)
-    destination = Path(output).resolve()
+    # Identical files share storage, so each stored extent is read once.
+    extents: dict[tuple, list[tuple[Package, Entry]]] = {}
+    for package in container.packages:
+        for entry in package.entries:
+            if not entry.is_dir:
+                key = (entry.offset, entry.stored, entry.codec, entry.size, entry.digest)
+                extents.setdefault(key, []).append((package, entry))
+    total = sum(max(entries[0][1].size, 1) for entries in extents.values())
+    completed = 0
+    damaged: list[str] = []
     try:
         with container.path.open("rb") as archive:
-            total = sum(max(entry.size, 1) for package in container.packages
-                        for entry in package.entries if not entry.is_dir)
-            completed = 0
-            for package in container.packages:
+            for entries in extents.values():
+                entry = entries[0][1]
+                digest = hashlib.sha256()
+                size = 0
+                try:
+                    for chunk in _entry_chunks(archive, entry):
+                        digest.update(chunk)
+                        size += len(chunk)
+                        _progress(progress, (completed + size) * 100 // total,
+                                  f"Verifying {entry.rel}")
+                except OperationCancelled:
+                    raise
+                except NupError:
+                    size = -1
+                if size != entry.size or digest.digest() != entry.digest:
+                    damaged.extend(f"{_package_label(package)}/{item.rel}"
+                                   for package, item in entries)
+                completed += max(entry.size, 1)
+                _progress(progress, completed * 100 // total, f"Verifying {entry.rel}")
+    except OSError as exc:
+        raise NupError(f"Cannot read NUP file: {exc}") from exc
+    if damaged:
+        listed = "\n  • ".join(damaged[:20])
+        more = f"\n  …and {len(damaged) - 20} more" if len(damaged) > 20 else ""
+        raise NupError(f"{len(damaged)} damaged file(s) found:\n  • {listed}{more}")
+    _progress(progress, 100, "Verification complete")
+    return {
+        "packages": len(container.packages),
+        "files": sum(len(entries) for entries in extents.values()),
+        "bytes": sum(entry.size for entries in extents.values() for _, entry in entries),
+    }
+
+
+def _subtree_entries(package: Package, subtree: str) -> list[Entry]:
+    """Entries in the exefs or romfs folders of a package, in any program or patch layer."""
+    pointer = (package.pointers or (None, None))[("exefs", "romfs").index(subtree)]
+    recorded = next((entry.rel + "/" for entry in package.entries
+                     if entry.is_dir and entry.dir_id == pointer), None)
+
+    def wanted(entry: Entry) -> bool:
+        folders = entry.rel.casefold().split("/")
+        if not entry.is_dir:
+            folders.pop()
+        content = next((name for name in folders if name in ("exefs", "romfs")), None)
+        return content == subtree or (
+            recorded is not None and (entry.rel + "/").startswith(recorded)
+        )
+
+    return [entry for entry in package.entries if wanted(entry)]
+
+
+class _ExtractionLog:
+    """Files and folders an extraction created, so that cancelling can remove them again."""
+
+    def __init__(self) -> None:
+        self.files: list[Path] = []
+        self.folders: list[Path] = []
+
+    def make_folder(self, folder: Path) -> None:
+        missing = []
+        current = folder
+        while not current.exists():
+            missing.append(current)
+            current = current.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        self.folders.extend(reversed(missing))
+
+    def undo(self) -> None:
+        for file in self.files:
+            try:
+                file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for folder in reversed(self.folders):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # not empty: something else was put there meanwhile
+
+
+def extract_nup(path: str | Path, output: str | Path,
+                progress: Progress | None = None, *,
+                packages: Iterable[int] | None = None, subtree: str = "") -> None:
+    """Extract all packages, or those at the given indices, optionally only exefs or romfs.
+
+    Files are put in place only once verified. Cancelling removes what this call created; files
+    that it had already replaced keep their new content.
+    """
+    if subtree not in ("", "exefs", "romfs"):
+        raise NupError(f"Unknown package content: {subtree}.")
+    container = _read_container(path)
+    indices = range(len(container.packages)) if packages is None else sorted(set(packages))
+    if not indices:
+        raise NupError("Select at least one package to extract.")
+    if any(not 0 <= index < len(container.packages) for index in indices):
+        raise NupError("A selected package is outside the container.")
+    selection = [
+        (package, _subtree_entries(package, subtree) if subtree else package.entries)
+        for package in (container.packages[index] for index in indices)
+    ]
+    if subtree:
+        selection = [(package, entries) for package, entries in selection if entries]
+        if not selection:
+            raise NupError(f"The selected packages have no {subtree} folder.")
+    destination = Path(output).resolve()
+    log = _ExtractionLog()
+    total = sum(max(entry.size, 1) for _, entries in selection
+                for entry in entries if not entry.is_dir)
+    completed = 0
+    try:
+        with container.path.open("rb") as archive:
+            for package, entries in selection:
                 root = _output_root(destination, package)
-                root.mkdir(parents=True, exist_ok=True)
+                log.make_folder(root)
                 root = root.resolve()
-                for entry in package.entries:
-                    target = (root / Path(entry.rel)).resolve()
-                    if not target.is_relative_to(root):
-                        raise NupError("Archive contains an unsafe extraction path.")
-                    if entry.is_dir:
-                        target.mkdir(parents=True, exist_ok=True)
-                        continue
-                    archive.seek(entry.offset)
-                    digest = hashlib.sha256()
-                    written = 0
-
-                    def report_file_progress() -> None:
-                        progress_value = (completed + min(written, max(entry.size, 1))) * 100 // max(total, 1)
-                        _progress(progress, progress_value, f"Extracting {entry.rel}")
-
-                    with target.open("wb") as extracted:
-                        if entry.codec == 0:
-                            reader = _LimitedReader(archive, entry.stored)
-                            while chunk := reader.read(1024 * 1024):
+                partial = root / ".nupstudio-extract.tmp"
+                try:
+                    for entry in entries:
+                        target = (root / Path(entry.rel)).resolve()
+                        if not target.is_relative_to(root):
+                            raise NupError("Archive contains an unsafe extraction path.")
+                        if entry.is_dir:
+                            log.make_folder(target)
+                            continue
+                        log.make_folder(target.parent)
+                        digest = hashlib.sha256()
+                        written = 0
+                        with partial.open("wb") as extracted:
+                            for chunk in _entry_chunks(archive, entry):
                                 extracted.write(chunk)
                                 digest.update(chunk)
                                 written += len(chunk)
-                                report_file_progress()
-                        else:
-                            reader = _LimitedReader(archive, entry.stored)
-                            try:
-                                with zstandard.ZstdDecompressor().stream_reader(reader) as decoded:
-                                    while chunk := decoded.read(
-                                        min(1024 * 1024, entry.size - written + 1)
-                                    ):
-                                        if written + len(chunk) > entry.size:
-                                            raise NupError(
-                                                f"Decompressed file exceeds its declared size: {entry.rel}"
-                                            )
-                                        extracted.write(chunk)
-                                        digest.update(chunk)
-                                        written += len(chunk)
-                                        report_file_progress()
-                            except zstandard.ZstdError as exc:
-                                raise NupError(f"Cannot decompress {entry.rel}: {exc}") from exc
-                    if written != entry.size or digest.digest() != entry.digest:
-                        raise NupError(f"Extracted file failed SHA-256 verification: {entry.rel}")
-                    completed += max(entry.size, 1)
-                    _progress(progress, completed * 100 // max(total, 1),
-                              f"Extracting {entry.rel}")
+                                _progress(progress,
+                                          (completed + min(written, entry.size)) * 100 // total,
+                                          f"Extracting {entry.rel}")
+                        if written != entry.size or digest.digest() != entry.digest:
+                            raise NupError(
+                                f"Extracted file failed SHA-256 verification: {entry.rel}"
+                            )
+                        existed = target.exists()
+                        os.replace(partial, target)
+                        if not existed:
+                            log.files.append(target)
+                        completed += max(entry.size, 1)
+                        _progress(progress, completed * 100 // total, f"Extracting {entry.rel}")
+                finally:
+                    partial.unlink(missing_ok=True)
+    except OperationCancelled:
+        log.undo()
+        raise
     except OSError as exc:
         raise NupError(f"Cannot extract package: {exc}") from exc
     _progress(progress, 100, "Extraction complete")
@@ -1457,7 +1700,34 @@ def edit_metadata(path: str | Path, output: str | Path | None = None, *,
                   display_version: str = "", icon_path: str = "",
                   package_index: int = 0,
                   progress: Progress | None = None) -> None:
+    edit_packages(path, output, {package_index: {
+        "title_id": title_id, "title": title, "publisher": publisher,
+        "base_version": base_version, "update_version": update_version,
+        "display_version": display_version, "icon_path": icon_path,
+    }}, progress=progress)
+
+
+def edit_packages(path: str | Path, output: str | Path | None,
+                  edits: dict[int, dict[str, str]], *,
+                  progress: Progress | None = None) -> None:
+    """Apply metadata edits, keyed by package index, in a single rewrite of the container."""
     container = _read_container(path)
+    for package_index, values in edits.items():
+        _edit_package(container, package_index, **values)
+    destination = Path(output).resolve() if output else container.path
+    for existing_package in container.packages:
+        for entry in existing_package.entries:
+            if entry.is_dir:
+                continue
+            entry.source_offset = entry.offset
+    _write_container(container.packages, destination, source_archive=container.path,
+                     progress=progress)
+    _progress(progress, 100, "Metadata saved")
+
+
+def _edit_package(container: Container, package_index: int, *, title_id: str, title: str,
+                  publisher: str, base_version: str, update_version: str,
+                  display_version: str, icon_path: str) -> None:
     if (not isinstance(package_index, int) or isinstance(package_index, bool)
             or not 0 <= package_index < len(container.packages)):
         raise NupError(f"Package index is outside the container: {package_index}.")
@@ -1471,12 +1741,3 @@ def edit_metadata(path: str | Path, output: str | Path | None = None, *,
         package.metadata, title=title, publisher=publisher,
         version=display_version, icon_path=icon_path,
     )
-    destination = Path(output).resolve() if output else container.path
-    for existing_package in container.packages:
-        for entry in existing_package.entries:
-            if entry.is_dir:
-                continue
-            entry.source_offset = entry.offset
-    _write_container(container.packages, destination, source_archive=container.path,
-                     progress=progress)
-    _progress(progress, 100, "Metadata saved")
