@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -23,6 +24,7 @@ if os.name != "nt":
 from .layout import (
     EditionLayout,
     LayoutError,
+    child_folder,
     ensure_no_legacy_overwrite,
     legacy_exclusions,
     metadata_directories,
@@ -262,21 +264,28 @@ def _parse_uint(text: str, *, base: int = 10, limit: int = 0xFFFFFFFF) -> int:
     return value
 
 
+# Folders inside a package that can be selected on their own and still belong to it.
+_INNER_FOLDERS = ("program1", "program", "base", "0")
+
+
 def _classify_package(path: Path) -> tuple[int, int, int]:
+    """Return the kind, DLC title ID, and version that a package folder's own location gives it.
+
+    Folders further up say where the dump is kept, not what it is.
+    """
     parts = [part.casefold() for part in path.parts]
-    kind, title_id, version = 0, 0, 0
-    for index, part in enumerate(parts):
-        if part == "updates" and index + 1 < len(parts) and parts[index + 1].isdecimal():
-            kind, version = 1, int(parts[index + 1])
-        elif part == "dlc" and index + 2 < len(parts):
-            candidate = parts[index + 1]
-            if re.fullmatch(r"[0-9a-fA-F]{16}", candidate) and parts[index + 2].isdecimal():
-                kind, title_id, version = 2, int(candidate, 16), int(parts[index + 2])
-        elif part == "dlc" and index + 2 == len(parts):
-            candidate = parts[index + 1]
-            if re.fullmatch(r"[0-9a-fA-F]{16}", candidate):
-                kind, title_id, version = 2, int(candidate, 16), 0
-    return kind, title_id, version
+    while parts:
+        if len(parts) >= 2 and parts[-2] == "updates" and parts[-1].isdecimal():
+            return 1, 0, int(parts[-1])
+        if (len(parts) >= 3 and parts[-3] == "dlc" and parts[-1].isdecimal()
+                and re.fullmatch(r"[0-9a-f]{16}", parts[-2])):
+            return 2, int(parts[-2], 16), int(parts[-1])
+        if len(parts) >= 2 and parts[-2] == "dlc" and re.fullmatch(r"[0-9a-f]{16}", parts[-1]):
+            return 2, int(parts[-1], 16), 0
+        if parts[-1] not in _INNER_FOLDERS:
+            break
+        parts.pop()
+    return 0, 0, 0
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -568,12 +577,17 @@ def _collect_metadata(groups: Iterable[list[Entry]]) -> tuple[dict[str, str], En
 
 
 def _layout_metadata(layout: EditionLayout) -> tuple[dict[str, str], Entry | None, Entry | None]:
-    groups = []
+    """Metadata of the newest update: its preferred folders, the rest of it, then the base."""
+    update = layout.native_root.parent if layout.native_root else layout.exefs.parent
+    own, inherited = [], []
     for directory in metadata_directories(layout):
-        entries = _metadata_entries(directory)
-        groups.append([entry for entry in entries
-                       if entry.source and entry.source.parent == directory])
-    return _collect_metadata(groups)
+        group = [entry for entry in _metadata_entries(directory)
+                 if entry.source and entry.source.parent == directory]
+        (own if directory.is_relative_to(update) else inherited).append(group)
+    base = child_folder(layout.workspace, "base")
+    return _collect_metadata([
+        *own, *_metadata_groups(update), *inherited, *([_metadata_entries(base)] if base else ()),
+    ])
 
 
 def _is_previous_output(path: Path, output: Path) -> bool:
@@ -729,6 +743,7 @@ def _make_build_packages(
     for package in packages:
         if package.kind == 1 and not package.title_id:
             package.title_id = base_title_id
+    _check_distinct(packages, packages)
     return packages
 
 
@@ -1775,6 +1790,34 @@ def _output_root(output: Path, package: Package) -> Path:
     raise NupError(f"Unsupported package kind: {package.kind}.")
 
 
+def _check_distinct(packages: list[Package], changed: Iterable[Package]) -> None:
+    """Refuse packages that would be extracted into the folder of another one."""
+    labels = Counter(_package_label(package) for package in packages)
+    for package in changed:
+        if labels[_package_label(package)] > 1:
+            raise NupError(
+                "Two packages would have the same type, title ID, and version: "
+                f"{_package_label(package)}. Give each one its own version."
+            )
+
+
+def _case_conflict(entries: list[Entry]) -> tuple[str, str] | None:
+    """Return two names that would become one where upper and lower case are the same."""
+    seen: dict[str, Entry] = {}
+    for entry in entries:
+        other = seen.setdefault(entry.rel.casefold(), entry)
+        if other is not entry and not (other.is_dir and entry.is_dir):
+            return other.rel, entry.rel
+    return None
+
+
+def _ignores_case(folder: Path) -> bool:
+    """Whether the drive of an existing folder treats upper and lower case as the same."""
+    with tempfile.NamedTemporaryFile(prefix=".nupstudio-case-", dir=folder) as probe:
+        path = Path(probe.name)
+        return path.with_name(path.name.upper()).exists()
+
+
 def _entry_chunks(archive, entry: Entry) -> Iterable[bytes]:
     """Yield the decoded content of a stored file."""
     archive.seek(entry.offset)
@@ -1921,6 +1964,11 @@ def extract_nup(path: str | Path, output: str | Path,
         selection = [(package, entries) for package, entries in selection if entries]
         if not selection:
             raise NupError(f"The selected packages have no {subtree} folder.")
+    if len({_package_label(package) for package, _ in selection}) < len(selection):
+        raise NupError(
+            "Several selected packages have the same type, title ID, and version, so they would "
+            "overwrite each other. Extract them one at a time, into different folders."
+        )
     destination = _full_path(output)
     log = _ExtractionLog()
     total = sum(max(entry.size, 1) for _, entries in selection
@@ -1932,6 +1980,13 @@ def extract_nup(path: str | Path, output: str | Path,
                 root = _output_root(destination, package)
                 log.make_folder(root)
                 root = root.resolve()
+                conflict = _case_conflict(entries)
+                if conflict and _ignores_case(root):
+                    log.undo()
+                    raise NupError(
+                        "This NUP has names that differ only in upper and lower case, which the "
+                        f"output drive cannot keep apart: {conflict[0]} and {conflict[1]}."
+                    )
                 partial = root / ".nupstudio-extract.tmp"
                 try:
                     for entry in entries:
@@ -2055,8 +2110,13 @@ def edit_packages(path: str | Path, output: str | Path | None,
                   progress: Progress | None = None) -> None:
     """Apply metadata edits, keyed by package index, in a single rewrite of the container."""
     container = _read_container(path)
+    labels = [_package_label(package) for package in container.packages]
     for package_index, values in edits.items():
         _edit_package(container, package_index, **values)
+    _check_distinct(container.packages, [
+        package for package, label in zip(container.packages, labels)
+        if _package_label(package) != label
+    ])
     destination = _full_path(output) if output else container.path
     if destination == container.path and _edit_in_place(container, progress):
         _progress(progress, 100, "Metadata saved")

@@ -346,6 +346,99 @@ class ContainerTests(unittest.TestCase):
         sync_folder.assert_called_once()
         core._sync_folder(self.root)
 
+    def test_location_of_a_dump_does_not_change_its_package(self):
+        identity = "0100000000001001"
+        cases = {
+            "updates/2024/GameA/base": (0, 0, 0), "updates/2024/GameA": (0, 0, 0),
+            f"dlc/{identity}/2/Game/base": (0, 0, 0), "updates/x": (0, 0, 0),
+            "game/updates/5": (1, 0, 5), "updates/2024/GameA/updates/7": (1, 0, 7),
+            "updates/5/program1": (1, 0, 5), "updates/0": (1, 0, 0),
+            f"dlc/{identity}": (2, int(identity, 16), 0),
+            f"dlc/{identity}/2": (2, int(identity, 16), 2),
+            f"dlc/{identity}/0/base/program/0": (2, int(identity, 16), 0),
+            f"dlc/{identity}/2/updates/1": (1, 0, 1),
+        }
+        for path, expected in cases.items():
+            with self.subTest(path):
+                self.assertEqual(core._classify_package(Path("/dumps") / path), expected)
+
+    def test_details_are_found_wherever_an_update_or_its_base_keeps_them(self):
+        places = ("updates/5/romfs/control.nacp", "updates/5/control/Acd_0/control.nacp",
+                  "base/control/Acd_0/control.nacp", "base/romfs/control.nacp")
+        for index, place in enumerate(places):
+            with self.subTest(place):
+                dump = self.root / f"game{index}"
+                for rel, data in (("base/exefs/main", b"1"), ("updates/5/exefs/main", b"2"),
+                                  (place, nacp_bytes("Title", "Publisher", "1.5"))):
+                    (dump / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (dump / rel).write_bytes(data)
+                self.assertEqual(core.inspect_folder(dump)["title"], "Title")
+                core.pack_folder(dump, self.nup)
+                update = core.inspect_nup(self.nup)["packages"][1]
+                self.assertEqual(update["metadata"]["title"], "Title")
+        # An update's own details come before those of its base.
+        (dump / "base/control").mkdir()
+        (dump / "base/control/control.nacp").write_bytes(nacp_bytes("Base", "Publisher", "1.0"))
+        (dump / "updates/5/romfs").mkdir()
+        (dump / "updates/5/romfs/control.nacp").write_bytes(nacp_bytes("Update", "", "1.5"))
+        found = core.inspect_folder(dump)
+        self.assertEqual((found["title"], found["publisher"], found["display_version"]),
+                         ("Update", "Publisher", "1.5"))
+
+    def test_packages_that_would_overwrite_each_other_are_refused(self):
+        (self.root / "dump/updates/6/exefs").mkdir(parents=True)
+        (self.root / "dump/updates/6/exefs/main").write_bytes(b"six")
+        core.pack_folder(self.root / "dump", self.nup)
+        before = self.nup.read_bytes()
+        with self.assertRaisesRegex(core.NupError, "updates/6"):
+            core.edit_metadata(self.nup, update_version="6", package_index=1)
+        self.assertEqual(self.nup.read_bytes(), before)
+        # Such an archive from elsewhere can be repaired, and extracted one package at a time.
+        with patch.object(core, "_check_distinct"):
+            core.edit_metadata(self.nup, update_version="6", package_index=1)
+        with self.assertRaisesRegex(core.NupError, "one at a time"):
+            core.extract_nup(self.nup, self.out)
+        self.assertFalse(self.out.exists())
+        core.extract_nup(self.nup, self.out, packages=[2])
+        self.assertEqual((self.out / "updates/6/exefs/main").read_bytes(), b"six")
+        core.edit_metadata(self.nup, title="Only a title", package_index=1)
+        core.edit_metadata(self.nup, update_version="5", package_index=1)
+        core.extract_nup(self.nup, self.root / "all")
+        (self.root / "dump/updates/06/exefs").mkdir(parents=True)
+        (self.root / "dump/updates/06/exefs/main").write_bytes(b"again")
+        with self.assertRaisesRegex(core.NupError, "updates/6"):
+            core.pack_folder(self.root / "dump", self.nup)
+
+    def test_names_differing_in_case_are_not_merged(self):
+        build = core._make_build_packages
+
+        def rename(*args):
+            packages = build(*args)
+            for entry in packages[0].entries:
+                if entry.rel == "romfs/empty.bin":
+                    entry.name, entry.rel = "MAIN.bin", "romfs/MAIN.bin"
+            return packages
+
+        (self.root / "dump/base/romfs/main.bin").write_bytes(b"lower")
+        with patch.object(core, "_make_build_packages", rename), \
+                patch.object(core, "ensure_no_legacy_overwrite"):
+            core.pack_folder(self.root / "dump", self.nup)
+        core.verify_nup(self.nup)
+        with patch.object(core, "_ignores_case", return_value=True), \
+                self.assertRaisesRegex(core.NupError, "MAIN.bin and romfs/main.bin"):
+            core.extract_nup(self.nup, self.out)
+        self.assertFalse(self.out.exists())
+        (self.root / "Probe").touch()
+        ignores_case = (self.root / "pROBE").exists()
+        self.assertEqual(core._ignores_case(self.root), ignores_case)
+        if ignores_case:
+            with self.assertRaises(core.NupError):
+                core.extract_nup(self.nup, self.out)
+        else:
+            core.extract_nup(self.nup, self.out)
+            self.assertEqual((self.out / "base/romfs/main.bin").read_bytes(), b"lower")
+            self.assertEqual((self.out / "base/romfs/MAIN.bin").read_bytes(), b"")
+
     def test_stale_journal_never_touches_another_archive(self):
         self.large_archive()
         journal = core._edit_journal(self.nup)

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import html
 import re
 import tempfile
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6 import QtGui
+from PySide6.QtCore import QThread, Qt, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -23,6 +25,22 @@ from PySide6.QtWidgets import (
 )
 
 from . import ns2db
+
+
+def plain_label(text: str = "") -> QLabel:
+    """A label for text from files or NS2DB, which must never be treated as formatting."""
+    label = QLabel()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setText(text)
+    label.setWordWrap(True)
+    return label
+
+
+def plain_text(text: str) -> str:
+    """Protect such text where Qt decides itself what is formatting: messages and tooltips."""
+    if not QtGui.Qt.mightBeRichText(text):
+        return text
+    return f'<span style="white-space: pre-wrap">{html.escape(text)}</span>'
 
 
 class LookupWorker(QThread):
@@ -94,12 +112,11 @@ class ReviewDialog(QDialog):
         self.setWindowTitle("Review details from NS2DB")
         self.resize(620, 420)
         layout = QVBoxLayout(self)
-        explanation = QLabel(
+        explanation = plain_label(
             f"{scope}\n\n"
             "Compare your current values with the details from NS2DB.\n"
             "Check the details you want to use; unchecked values will stay as they are."
         )
-        explanation.setWordWrap(True)
         layout.addWidget(explanation)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -107,22 +124,20 @@ class ReviewDialog(QDialog):
         form = QFormLayout(contents)
         self.checks: dict[str, QCheckBox] = {}
         for key, value in proposed.items():
-            check = QCheckBox(f"Use NS2DB value: {value}")
+            check = QCheckBox("Use NS2DB value: " + value.replace("&", "&&"))
             check.setChecked(not current.get(key))
-            check.setToolTip(f"Current value: {current.get(key) or 'Not set'}")
-            form.addRow(
-                f"{FIELD_LABELS[key]}\nCurrent value: {current.get(key) or 'Not set'}", check
-            )
+            check.setToolTip(plain_text(f"Current value: {current.get(key) or 'Not set'}"))
+            form.addRow(plain_label(
+                f"{FIELD_LABELS[key]}\nCurrent value: {current.get(key) or 'Not set'}"
+            ), check)
             self.checks[key] = check
         if cover_url:
             cover = QCheckBox("Download the cover and use it as the package icon")
-            cover.setToolTip(cover_url)
+            cover.setToolTip(plain_text(cover_url))
             form.addRow("Cover artwork", cover)
             self.checks["icon_path"] = cover
         if notes:
-            note = QLabel("\n".join(notes))
-            note.setWordWrap(True)
-            form.addRow("Details that can't be used", note)
+            form.addRow("Details that can't be used", plain_label("\n".join(notes)))
         if not self.checks:
             form.addRow(QLabel("There are no details you can use from this release."))
         scroll.setWidget(contents)
@@ -173,8 +188,7 @@ class LookupPanel(QWidget):
         self.review_button = QPushButton("Review selected release")
         self.review_button.clicked.connect(self.review)
         self.review_button.setEnabled(False)
-        self.status = QLabel("Search NS2DB by title ID or game name.")
-        self.status.setWordWrap(True)
+        self.status = plain_label("Search NS2DB by title ID or game name.")
         search_row = QHBoxLayout()
         search_row.addWidget(self.mode)
         search_row.addWidget(self.query, 1)

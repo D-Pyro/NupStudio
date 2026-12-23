@@ -42,7 +42,7 @@ class EditionLayout:
         return self.kind == "native"
 
 
-def _child_dir(parent: Path, name: str) -> Path | None:
+def child_folder(parent: Path, name: str) -> Path | None:
     """Case-insensitive, symlink-free subdirectory lookup."""
     direct = parent / name
     if direct.is_dir() and not direct.is_symlink():
@@ -76,7 +76,7 @@ def _native_exefs(update: Path) -> Path | None:
 
 
 def _update_dirs(workspace: Path) -> list[tuple[int, Path]]:
-    updates = _child_dir(workspace, "updates")
+    updates = child_folder(workspace, "updates")
     if not updates:
         return []
     found = []
@@ -92,13 +92,13 @@ def _update_dirs(workspace: Path) -> list[tuple[int, Path]]:
 def _first_dir(parent: Path, *relative: str) -> Path | None:
     current: Path | None = parent
     for name in relative:
-        current = _child_dir(current, name) if current else None
+        current = child_folder(current, name) if current else None
     return current
 
 
 def find_root_dlc(workspace: Path) -> tuple[Path, ...]:
     """Return root-level dlc/<title_id>/ folders (versioned or not)."""
-    dlc = _child_dir(workspace, "dlc")
+    dlc = child_folder(workspace, "dlc")
     if not dlc:
         return ()
     try:
@@ -125,10 +125,10 @@ def resolve_layout(workspace: str | Path) -> EditionLayout | None:
             return EditionLayout(root, "native", exefs, version, control, program, dlc)
 
     for version, update in updates:
-        exefs = _child_dir(update, "exefs")
+        exefs = child_folder(update, "exefs")
         if exefs:
             control = (_first_dir(update, "control", NATIVE_CONTROL)
-                       or _child_dir(update, "control")
+                       or child_folder(update, "control")
                        or _first_dir(root, "base", "control"))
             return EditionLayout(root, "legacy_update", exefs, version, control, None, dlc)
 
@@ -137,9 +137,9 @@ def resolve_layout(workspace: str | Path) -> EditionLayout | None:
         return EditionLayout(root, "legacy_base", exefs, 0,
                              _first_dir(root, "base", "control"), None, dlc)
 
-    exefs = _child_dir(root, "exefs")
+    exefs = child_folder(root, "exefs")
     if exefs:
-        return EditionLayout(root, "root", exefs, 0, _child_dir(root, "control"), None, dlc)
+        return EditionLayout(root, "root", exefs, 0, child_folder(root, "control"), None, dlc)
     return None
 
 
@@ -175,7 +175,7 @@ def legacy_exclusions(package_root: Path) -> frozenset[str]:
         return frozenset()
     return frozenset(
         child.name.casefold() for name in LEGACY_NAMES
-        if (child := _child_dir(package_root, name))
+        if (child := child_folder(package_root, name))
     )
 
 

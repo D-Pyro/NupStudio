@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QThread, Qt, Signal, Slot
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -41,7 +41,10 @@ from .core import (
     verify_nup,
     error_text,
 )
-from .lookup import LookupPanel
+from .lookup import LookupPanel, plain_label, plain_text
+
+
+ICON_SIZE = 256  # the only width and height that the NUP specification describes
 
 
 class OperationWorker(QThread):
@@ -314,8 +317,7 @@ class MainWindow(QMainWindow):
         )
         self.edit_source.edit.textChanged.connect(self._invalidate_edit_lookup)
         layout.addWidget(self.edit_lookup)
-        self.edit_summary = QLabel("Select a NUP file to view package and compression details.")
-        self.edit_summary.setWordWrap(True)
+        self.edit_summary = plain_label("Select a NUP file to view package and compression details.")
         layout.addWidget(self.edit_summary)
         self.edit_action = QPushButton("Save metadata changes")
         self.edit_action.clicked.connect(self._start_edit)
@@ -326,8 +328,9 @@ class MainWindow(QMainWindow):
     def _make_extract_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        self.extract_summary = QLabel("Select a NUP file to view package and compression details.")
-        self.extract_summary.setWordWrap(True)
+        self.extract_summary = plain_label(
+            "Select a NUP file to view package and compression details."
+        )
         layout.addWidget(self.extract_summary)
         form = QFormLayout()
         self._configure_form(form)
@@ -437,7 +440,7 @@ class MainWindow(QMainWindow):
             self.extract_summary.setText("Select a NUP file to view package and compression details.")
             return
         try:
-            details = inspect_nup(path)
+            details = inspect_nup(path.strip())
         except (NupError, OSError) as exc:
             self.extract_summary.setText(f"Package details unavailable: {error_text(exc)}")
             return
@@ -745,22 +748,58 @@ class MainWindow(QMainWindow):
                 values[key] = values[key].strip()
         return edits
 
+    def _icons_fit(self, paths: list[str]) -> bool:
+        """Check the dimensions of the icons the user chose, and explain the first wrong one."""
+        for path in filter(None, paths):
+            reader = QImageReader(path)
+            reader.setDecideFormatFromContent(True)
+            size = reader.size()  # read from the image header, so even a huge file is quick
+            if (size.width(), size.height()) == (ICON_SIZE, ICON_SIZE):
+                continue
+            problem = (f"is {size.width()} × {size.height()} pixels" if size.isValid()
+                       else "cannot be read as an image")
+            QMessageBox.warning(self, "Icon can't be used", plain_text(
+                f"The icon {path} {problem}.\n\n"
+                f"Choose an image of {ICON_SIZE} × {ICON_SIZE} pixels."
+            ))
+            return False
+        return True
+
     def _start_pack(self) -> None:
+        # Buttons do not take the focus on macOS, so a typed path may not have been loaded yet.
+        # Loading also clears details that were filled in for the previous folder.
+        self._load_pack_fields()
+        overrides = self._pack_overrides()
+        if not self._icons_fit([overrides["icon_path"]]):
+            return
         self._run(self.pack_action, pack_folder, {
             "source": self.pack_source.edit.text(),
             "output": self.pack_output.edit.text(),
-            **self._pack_overrides(),
+            **overrides,
             "compression_level": self.pack_compression.currentData(),
         }, required_paths=("source", "output"))
 
     def _start_edit(self) -> None:
+        path = self.edit_source.edit.text().strip()
+        if path and path != self._loaded_edit_source:
+            # The form still describes another file (see _start_pack), so saving would mix them up.
+            self._load_edit_fields()
+            QMessageBox.warning(self, "Nothing was saved", plain_text(
+                "The details of this NUP have only just been loaded. Make your changes, "
+                "then save again." if self._loaded_edit_source else self.edit_summary.text()
+            ))
+            return
+        edits = self._edited_packages()
+        if not self._icons_fit([values["icon_path"] for values in edits.values()]):
+            return
         self._run(self.edit_action, edit_packages, {
             "path": self.edit_source.edit.text(),
-            "output": self.edit_output.edit.text() or None,
-            "edits": self._edited_packages(),
+            "output": self.edit_output.edit.text().strip() or None,
+            "edits": edits,
         }, required_paths=("path",))
 
     def _start_extract(self) -> None:
+        self._extract_source_finished()  # the package list must belong to this file
         count = self.extract_packages.count()
         selected = [index for index in range(count)
                     if self.extract_packages.item(index).checkState() == Qt.CheckState.Checked]
@@ -793,6 +832,9 @@ class MainWindow(QMainWindow):
         if not all(str(arguments.get(key) or "").strip() for key in required_paths):
             QMessageBox.warning(self, "Missing path", "Choose the required file and folder paths.")
             return
+        for key in ("path", "source", "output"):
+            if arguments.get(key):
+                arguments[key] = arguments[key].strip()  # pasted paths often have stray spaces
         button.setEnabled(False)
         self.cancel_action.setEnabled(True)
         self.cancel_action.show()
@@ -825,7 +867,7 @@ class MainWindow(QMainWindow):
         self.cancel_action.hide()
         if error:
             self.statusBar().showMessage("Operation failed")
-            QMessageBox.critical(self, "NUP operation failed", error)
+            QMessageBox.critical(self, "NUP operation failed", plain_text(error))
         else:
             self.statusBar().showMessage("Operation complete")
             if button is self.edit_action and self.worker:
