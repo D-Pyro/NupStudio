@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import os
 import re
 import struct
+import sys
 import threading
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 import zstandard
+
+if os.name != "nt":
+    import fcntl
 
 from .layout import (
     EditionLayout,
@@ -87,6 +93,7 @@ class Entry:
     codec: int = 0
     dir_id: int = -1
     source_offset: int = 0
+    modified: int | None = None  # of the source file, when it was scanned
 
 
 @dataclass
@@ -110,6 +117,7 @@ class Container:
     packages: list[Package]
     file_size: int
     blob_offset: int = 0
+    header: bytes = b""
 
 
 def _progress(callback: Progress | None, percent: int, message: str) -> None:
@@ -640,7 +648,8 @@ def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
             if not is_dir:
                 try:
                     # Not child.stat(): Windows can cache an outdated size for hard links there.
-                    entry.size = path.stat().st_size
+                    status = path.stat()
+                    entry.size, entry.modified = status.st_size, status.st_mtime_ns
                 except OSError as exc:
                     raise NupError(f"Cannot inspect file {path}: {exc}") from exc
             entries.append(entry)
@@ -1062,7 +1071,69 @@ def _rewrite_container(packages: list[Package], output: Path, source_archive: Pa
 
 def _sync(file) -> None:
     file.flush()
+    if sys.platform == "darwin":
+        try:  # fsync alone leaves data in the drive's cache on macOS
+            fcntl.fcntl(file.fileno(), fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass  # not supported by every file system
     os.fsync(file.fileno())
+
+
+def _sync_folder(folder: Path) -> None:
+    """Make sure that files just created or renamed in a folder survive a power failure."""
+    if os.name == "nt":
+        return  # Windows cannot sync folders; NTFS journals these changes itself
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+class _Overlapped(ctypes.Structure):
+    _fields_ = [("internal", ctypes.c_void_p), ("internal_high", ctypes.c_void_p),
+                ("offset", ctypes.c_uint32), ("offset_high", ctypes.c_uint32),
+                ("event", ctypes.c_void_p)]
+
+
+@contextmanager
+def _edit_lock(archive) -> Iterator[bool]:
+    """Hold the only edit lock of an open archive, across threads and programs.
+
+    Raises NupError if it is taken, and gives False if the file system has no locks. The system
+    releases it if the program ends, so a lock that can be taken means that no edit is running.
+    """
+    busy = NupError("The metadata of this NUP is being saved. Try again when that has finished.")
+    if os.name != "nt":
+        try:
+            fcntl.flock(archive.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise busy from None
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(archive.fileno(), fcntl.LOCK_UN)
+        return
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(archive.fileno()))
+    # Windows locks block reading, so lock one byte far beyond the end of any file.
+    place = _Overlapped(offset_high=0x40000000)
+    if not kernel32.LockFileEx(handle, 3, 0, 1, 0, ctypes.byref(place)):  # exclusive, no waiting
+        error = ctypes.get_last_error()
+        if error == 33:  # ERROR_LOCK_VIOLATION
+            raise busy
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(place))
 
 
 def _write_head(archive, head: bytes) -> None:
@@ -1074,10 +1145,9 @@ def _write_head(archive, head: bytes) -> None:
 
 
 def _edit_in_place(container: Container, progress: Progress | None = None) -> bool:
-    """Rewrite only the tables and metadata of a container, if they fit before its file data.
+    """Rewrite only the tables and metadata of a container, if that is possible and safe.
 
-    The previous start of the file is kept in a journal until the new one is stored, so that an
-    interrupted edit is undone the next time the container is read.
+    They must fit before the file data. Returns False if the container has to be copied instead.
     """
     if _place_metadata(container.packages) > container.blob_offset:
         return False
@@ -1085,27 +1155,51 @@ def _edit_in_place(container: Container, progress: Progress | None = None) -> bo
     _write_tables(buffer, container.packages, container.blob_offset, container.file_size)
     head = buffer.getvalue().ljust(container.blob_offset, b"\0")
     _progress(progress, 0, "Saving metadata")
+    try:
+        archive = container.path.open("r+b")
+    except PermissionError:
+        if os.name == "nt":
+            raise  # replacing the file would fail as well
+        return False  # a read-only file can still be replaced
+    with archive:
+        if os.fstat(archive.fileno()).st_nlink > 1:
+            return False  # writing to it would change its other hard links too
+        with _edit_lock(archive) as locked:
+            # Without locks, others could mistake this edit for an interrupted one.
+            return locked and _replace_head(container, archive, head)
+
+
+def _replace_head(container: Container, archive, head: bytes) -> bool:
+    """Store the new start of a locked container.
+
+    The previous one is kept in a journal until then, so that an interrupted edit is undone the
+    next time the container is read.
+    """
+    previous = archive.read(container.blob_offset)
+    if len(previous) != container.blob_offset or previous[:HEADER_SIZE] != container.header:
+        raise NupError("The NUP file changed while its metadata was being saved.")
     journal = _edit_journal(container.path)
     partial = journal.with_name(journal.name + ".tmp")
-    with container.path.open("r+b") as archive:
-        previous = archive.read(container.blob_offset)
-        if len(previous) != container.blob_offset or previous[:4] != b"NUP\x01":
-            raise NupError("The NUP file changed while its metadata was being saved.")
-        try:
-            with partial.open("wb") as saved:
-                saved.write(b"NUPJ" + struct.pack("<Q", container.file_size)
-                            + hashlib.sha256(previous).digest() + previous)
-                _sync(saved)
-            os.replace(partial, journal)
-        except OSError:
-            partial.unlink(missing_ok=True)
-            raise
-        try:
-            _write_head(archive, head)
-        except OSError:
-            _write_head(archive, previous)  # if this fails too, the journal remains
-            journal.unlink(missing_ok=True)
-            raise
+    try:
+        with partial.open("wb") as saved:
+            saved.write(b"NUPJ" + struct.pack("<Q", container.file_size)
+                        + hashlib.sha256(previous).digest() + previous)
+            _sync(saved)
+        os.replace(partial, journal)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+    try:
+        _sync_folder(journal.parent)
+    except OSError:
+        journal.unlink(missing_ok=True)
+        return False  # the journal might not survive a power failure
+    try:
+        _write_head(archive, head)
+    except OSError:
+        _write_head(archive, previous)  # if this fails too, the journal remains
+        journal.unlink(missing_ok=True)
+        raise
     journal.unlink(missing_ok=True)
     return True
 
@@ -1118,14 +1212,17 @@ def _recover_interrupted_edit(path: Path) -> None:
     with path.open("rb") as archive:
         if archive.read(4) != bytes(4):
             return  # the edit had finished, or this is a different file
-    data = journal.read_bytes()
-    previous = data[44:]
-    if (data[:4] != b"NUPJ" or data[12:44] != hashlib.sha256(previous).digest()
-            or data[4:12] != struct.pack("<Q", path.stat().st_size)):
-        return
-    with path.open("r+b") as archive:
+    with path.open("r+b") as archive, _edit_lock(archive) as locked:
+        # An edit that was still running a moment ago may have finished by now.
+        if not locked or archive.read(4) != bytes(4) or not journal.is_file():
+            return
+        data = journal.read_bytes()
+        previous = data[44:]
+        if (data[:4] != b"NUPJ" or data[12:44] != hashlib.sha256(previous).digest()
+                or data[4:12] != struct.pack("<Q", path.stat().st_size)):
+            return
         _write_head(archive, previous)
-    journal.unlink(missing_ok=True)
+        journal.unlink(missing_ok=True)
 
 
 def _copy_exact(source, destination, size: int,
@@ -1195,23 +1292,29 @@ class _PackWriter:
         writer.close()
         return output.getvalue()
 
+    @staticmethod
+    def check_unchanged(entry: Entry, size: int) -> None:
+        """Compare a file, after reading ``size`` bytes of it, with what the scan found."""
+        if size == entry.size:
+            status = entry.source.stat()
+            if status.st_size == size and entry.modified in (None, status.st_mtime_ns):
+                return
+        raise NupError(f"Source file changed while packaging: {entry.rel}")
+
     def load(self, entry: Entry) -> _LoadedFile:
         """Worker thread: read, hash, and compress a file that is small or compressible."""
-        changed = NupError(f"Source file changed while packaging: {entry.rel}")
         if entry.size <= SMALL_FILE_SIZE:
             data = entry.source.read_bytes()
+            self.check_unchanged(entry, len(data))
             self.advance(entry.size)
             loaded = _LoadedFile(len(data), hashlib.sha256(data).digest(), 0, data)
-            if self.compresses(entry):
-                if loaded.size != entry.size:
-                    raise changed
-                if (loaded.size, loaded.digest) not in self.seen:
-                    compressed = self.compress(
-                        (data[at:at + COMPRESS_STEP] for at in range(0, len(data), COMPRESS_STEP)),
-                        loaded.size,
-                    )
-                    if len(compressed) < loaded.size:
-                        loaded.codec, loaded.data = 1, compressed
+            if self.compresses(entry) and (loaded.size, loaded.digest) not in self.seen:
+                compressed = self.compress(
+                    (data[at:at + COMPRESS_STEP] for at in range(0, len(data), COMPRESS_STEP)),
+                    loaded.size,
+                )
+                if len(compressed) < loaded.size:
+                    loaded.codec, loaded.data = 1, compressed
             return loaded
 
         if self.sizes[entry.size] > 1:  # possibly a duplicate, which need not be compressed
@@ -1221,6 +1324,7 @@ class _PackWriter:
                     digest.update(chunk)
                     self.advance(0)
             if (entry.size, digest.digest()) in self.seen:
+                self.check_unchanged(entry, entry.size)
                 self.advance(entry.size)
                 return _LoadedFile(entry.size, digest.digest())
         digest = hashlib.sha256()
@@ -1231,15 +1335,14 @@ class _PackWriter:
             while chunk := source.read(COMPRESS_STEP):
                 size += len(chunk)
                 if size > entry.size:
-                    raise changed
+                    self.check_unchanged(entry, size)
                 digest.update(chunk)
                 self.advance(len(chunk))
                 yield chunk
 
         with entry.source.open("rb") as source:
             compressed = self.compress(chunks(), entry.size)
-        if size != entry.size:
-            raise changed
+        self.check_unchanged(entry, size)
         if len(compressed) < size:
             return _LoadedFile(size, digest.digest(), 1, compressed)
         return _LoadedFile(size, digest.digest())
@@ -1264,6 +1367,7 @@ class _PackWriter:
                     self.advance(len(chunk))
                 self.report()
                 chunk = following.result()
+        self.check_unchanged(entry, size)
         return _LoadedFile(size, digest.digest())
 
     def write(self, destination, position: int) -> int:
@@ -1633,7 +1737,7 @@ def _read_container(path: str | Path) -> Container:
                     meta_start, meta_end = metadata_ranges[meta_index]
                     if first < meta_end and second > meta_start:
                         raise NupError("File extent overlaps package metadata.")
-            return Container(archive_path, packages, size, blob_offset)
+            return Container(archive_path, packages, size, blob_offset, header)
     except struct.error as exc:
         raise NupError("NUP file contains a malformed binary structure.") from exc
     except OSError as exc:

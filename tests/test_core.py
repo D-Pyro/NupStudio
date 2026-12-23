@@ -6,8 +6,9 @@ import struct
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from nupstudio import core
 
@@ -248,6 +249,103 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(self.nup.read_bytes(), before)
         self.assertEqual(self.names(), {"dump", "test.nup"})
 
+    def test_opening_an_archive_during_an_edit_leaves_the_edit_alone(self):
+        self.large_archive()
+        sync = core._sync
+        opened = []
+
+        def sync_and_open(file):
+            sync(file)
+            for action in (lambda: core.inspect_nup(self.nup),
+                           lambda: core.edit_metadata(self.nup, title="Other")):
+                if Path(file.name) == core._full_path(self.nup) and len(opened) < 4:
+                    with self.assertRaisesRegex(core.NupError, "is being saved"):
+                        opened.append(action)
+                        action()
+
+        with patch.object(core, "_sync", sync_and_open):
+            core.edit_metadata(self.nup, title="New")
+        self.assertEqual(len(opened), 4)
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "New")
+        core.verify_nup(self.nup)
+        self.assertEqual(self.names(), {"dump", "test.nup"})
+
+    def test_edit_lock_is_exclusive_and_does_not_block_reading(self):
+        with self.nup.open("r+b") as first, self.nup.open("r+b") as second:
+            with core._edit_lock(first) as locked:
+                self.assertTrue(locked)
+                with self.assertRaises(core.NupError), core._edit_lock(second):
+                    pass
+                self.assertEqual(second.read(), self.nup.read_bytes())
+            with core._edit_lock(second) as locked:
+                self.assertTrue(locked)
+
+    def test_archive_replaced_during_an_edit_is_not_overwritten(self):
+        self.large_archive()
+        place = core._place_metadata
+
+        def replace(packages, *args):
+            result = place(packages, *args)
+            if not args:
+                with patch.object(core, "_place_metadata", place):
+                    core.pack_folder(self.root / "dump", self.nup, title="Other", title_id="1")
+            return result
+
+        with patch.object(core, "_place_metadata", replace), self.assertRaises(core.NupError):
+            core.edit_metadata(self.nup, title="New")
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "Other")
+        core.verify_nup(self.nup)
+
+    def test_editing_leaves_other_hard_links_alone(self):
+        self.large_archive()
+        backup = self.root / "backup.nup"
+        try:
+            os.link(self.nup, backup)
+        except OSError:
+            self.skipTest("no hard links here")
+        before = backup.read_bytes()
+        core.edit_metadata(self.nup, title="New")
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "New")
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot replace read-only files")
+    def test_read_only_archive_is_replaced(self):
+        self.large_archive()
+        self.nup.chmod(0o444)
+        core.edit_metadata(self.nup, title="New")
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "New")
+
+    def test_archive_is_copied_if_an_edit_in_place_would_be_unsafe(self):
+        @contextmanager
+        def no_lock(_archive):
+            yield False
+
+        for name, value in (("_sync_folder", Mock(side_effect=OSError("unsupported"))),
+                            ("_edit_lock", no_lock)):
+            with self.subTest(name):
+                self.large_archive()
+                with patch.object(core, name, value), \
+                        patch.object(core, "_write_head") as write_head:
+                    core.edit_metadata(self.nup, title="New")
+                write_head.assert_not_called()
+                self.assertEqual(self.names(), {"dump", "test.nup"})
+                self.assertEqual(
+                    core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "New")
+
+    def test_journal_is_safe_on_disk_before_the_archive_changes(self):
+        self.large_archive()
+        before = self.nup.read_bytes()
+
+        def check(folder):
+            self.assertEqual(folder, core._full_path(self.root))
+            self.assertTrue(core._edit_journal(self.nup).is_file())
+            self.assertEqual(self.nup.read_bytes(), before)
+
+        with patch.object(core, "_sync_folder", side_effect=check) as sync_folder:
+            core.edit_metadata(self.nup, title="New")
+        sync_folder.assert_called_once()
+        core._sync_folder(self.root)
+
     def test_stale_journal_never_touches_another_archive(self):
         self.large_archive()
         journal = core._edit_journal(self.nup)
@@ -326,14 +424,22 @@ class ContainerTests(unittest.TestCase):
             changed.unlink()
             return packages
 
-        for small in (0, 1 << 22):
-            for change, error in ((grow, core.NupError), (remove, OSError)):
+        def touch(*args):
+            packages = scan(*args)
+            changed.write_bytes(bytes(len(original)))
+            status = changed.stat()
+            os.utime(changed, ns=(status.st_atime_ns, status.st_mtime_ns + 10**9))
+            return packages
+
+        cases = ((grow, core.NupError), (touch, core.NupError), (remove, OSError))
+        for small, level in ((0, 0), (0, 3), (1 << 22, 0), (1 << 22, 3)):
+            for change, error in cases:
                 changed.write_bytes(original)
-                with self.subTest(small=small, change=change.__name__), \
+                with self.subTest(small=small, level=level, change=change.__name__), \
                         patch.object(core, "SMALL_FILE_SIZE", small), \
                         patch.object(core, "_make_build_packages", change), \
                         self.assertRaises(error):
-                    core.pack_folder(self.root / "dump", self.nup, compression_level=3)
+                    core.pack_folder(self.root / "dump", self.nup, compression_level=level)
                 self.assertEqual(self.nup.read_bytes(), before)
                 self.assertEqual({p.name for p in self.root.iterdir()}, {"dump", "test.nup"})
         self.assertFalse([t for t in threading.enumerate() if t.name.startswith("nup-")])
