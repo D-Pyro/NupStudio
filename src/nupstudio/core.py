@@ -78,7 +78,9 @@ def _shown(text: object) -> str:
 
 def error_text(exc: BaseException) -> str:
     """Return an error message for display."""
-    return _shown(exc)
+    if isinstance(exc, MemoryError):
+        return "The computer ran out of memory. Close other programs or use a lower compression level."
+    return _shown(exc) or type(exc).__name__
 
 
 @dataclass
@@ -312,8 +314,13 @@ def _is_package(path: Path) -> bool:
         and re.fullmatch(r"[0-9a-fA-F]{16}", parts[-1]) is not None
         and not any(c.is_dir() and c.name.isdecimal() for c in _safe_iterdir(path))
     )
+    # A base may hold nothing but numbered programs, which must stay in their own folders.
+    programs = [path] if path.name.casefold() != "base" else [path, *(
+        child for child in _safe_iterdir(path)
+        if re.fullmatch(r"program[0-9]+", child.name.casefold())
+    )]
     return update_root or dlc_root or dlc_unversioned or any(
-        (path / name).is_dir() for name in ("exefs", "romfs")
+        (program / name).is_dir() for program in programs for name in ("exefs", "romfs")
     )
 
 
@@ -592,7 +599,7 @@ def _layout_metadata(layout: EditionLayout) -> tuple[dict[str, str], Entry | Non
 
 def _is_previous_output(path: Path, output: Path) -> bool:
     """Whether a source file is an earlier archive (or its partial copy) at the output path."""
-    if path in (_temporary_output(output), _edit_journal(output)):
+    if path in (_temporary_output(output), _edit_journal(output), _partial_journal(output)):
         return True
     if path != output:
         return False
@@ -612,6 +619,19 @@ def _temporary_output(output: Path) -> Path:
 
 def _edit_journal(archive: Path) -> Path:
     return archive.with_name(archive.name + ".nupstudio.journal")
+
+
+def _partial_journal(archive: Path) -> Path:
+    return archive.with_name(archive.name + ".nupstudio.journal.tmp")
+
+
+def _discard(*paths: Path) -> None:
+    """Delete files that are no longer needed, but do no harm if they stay a while longer."""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass  # for example, a virus scanner has it open; opening the archive tries again
 
 
 def _metadata_groups(root: Path, packed: list[Entry] | None = None) -> list[list[Entry]]:
@@ -1194,42 +1214,55 @@ def _replace_head(container: Container, archive, head: bytes) -> bool:
     if len(previous) != container.blob_offset or previous[:HEADER_SIZE] != container.header:
         raise NupError("The NUP file changed while its metadata was being saved.")
     journal = _edit_journal(container.path)
-    partial = journal.with_name(journal.name + ".tmp")
+    partial = _partial_journal(container.path)
     try:
-        with partial.open("wb") as saved:
+        saved = partial.open("wb")
+    except OSError:
+        return False  # for example, its name would be too long
+    try:
+        with saved:
             saved.write(b"NUPJ" + struct.pack("<Q", container.file_size)
                         + hashlib.sha256(previous).digest() + previous)
             _sync(saved)
         os.replace(partial, journal)
     except OSError:
-        partial.unlink(missing_ok=True)
+        _discard(partial)
         raise
     try:
         _sync_folder(journal.parent)
     except OSError:
-        journal.unlink(missing_ok=True)
+        _discard(journal)
         return False  # the journal might not survive a power failure
     try:
         _write_head(archive, head)
     except OSError:
         _write_head(archive, previous)  # if this fails too, the journal remains
-        journal.unlink(missing_ok=True)
+        _discard(journal)
         raise
-    journal.unlink(missing_ok=True)
+    _discard(journal)
     return True
 
 
 def _recover_interrupted_edit(path: Path) -> None:
-    """Undo an in-place edit that was cut off, for example by a power failure."""
-    journal = _edit_journal(path)
-    if not journal.is_file():
+    """Undo an in-place edit that was cut off, for example by a power failure, and clean up."""
+    journal, partial = _edit_journal(path), _partial_journal(path)
+    # Not Path.is_file, which can raise an error for names that are too long.
+    if not os.path.isfile(journal) and not os.path.isfile(partial):
         return
     with path.open("rb") as archive:
-        if archive.read(4) != bytes(4):
-            return  # the edit had finished, or this is a different file
+        interrupted = archive.read(4) == bytes(4)
+    if not interrupted:
+        # The edit had finished or not begun, so these are leftovers, unless it is running now.
+        try:
+            with path.open("r+b") as archive, _edit_lock(archive) as locked:
+                if locked and archive.read(4) == b"NUP\x01":
+                    _discard(journal, partial)
+        except (NupError, OSError):
+            pass
+        return
     with path.open("r+b") as archive, _edit_lock(archive) as locked:
         # An edit that was still running a moment ago may have finished by now.
-        if not locked or archive.read(4) != bytes(4) or not journal.is_file():
+        if not locked or archive.read(4) != bytes(4) or not os.path.isfile(journal):
             return
         data = journal.read_bytes()
         previous = data[44:]
@@ -1237,7 +1270,7 @@ def _recover_interrupted_edit(path: Path) -> None:
                 or data[4:12] != struct.pack("<Q", path.stat().st_size)):
             return
         _write_head(archive, previous)
-        journal.unlink(missing_ok=True)
+        _discard(journal, partial)
 
 
 def _copy_exact(source, destination, size: int,
@@ -1275,8 +1308,9 @@ class _PackWriter:
         self.progress = progress
         self.files = [entry for package in packages for entry in package.entries
                       if not entry.is_dir]
-        self.total = max(sum(entry.size for entry in self.files), 1)
         self.sizes = Counter(entry.size for entry in self.files)
+        self.total = max(sum(entry.size * self.passes(entry) for entry in self.files), 1)
+        self.counted: Counter[int] = Counter()  # progress of each file, by its id
         self.seen: dict[tuple[int, bytes], Entry] = {}
         self.processed = 0
         self.lock = threading.Lock()
@@ -1287,9 +1321,21 @@ class _PackWriter:
         _progress(self.progress, min(99, self.processed * 100 // self.total),
                   "Writing NUP container")
 
-    def advance(self, size: int) -> None:
+    def passes(self, entry: Entry) -> int:
+        """How often a file is read at most; reads that turn out unnecessary count as done."""
+        if entry.size <= SMALL_FILE_SIZE:
+            return 1
+        return 1 + self.compresses(entry) + (self.sizes[entry.size] > 1)
+
+    def finish(self, entry: Entry) -> None:
+        self.advance(entry.size * self.passes(entry) - self.counted.pop(id(entry), 0), entry)
+        del self.counted[id(entry)]
+
+    def advance(self, size: int, entry: Entry | None = None) -> None:
         with self.lock:
             self.processed += size
+            if entry is not None:
+                self.counted[id(entry)] += size
         if self.stopped.is_set():
             raise OperationCancelled("The operation was cancelled.")
 
@@ -1321,7 +1367,7 @@ class _PackWriter:
         if entry.size <= SMALL_FILE_SIZE:
             data = entry.source.read_bytes()
             self.check_unchanged(entry, len(data))
-            self.advance(entry.size)
+            self.advance(entry.size, entry)
             loaded = _LoadedFile(len(data), hashlib.sha256(data).digest(), 0, data)
             if self.compresses(entry) and (loaded.size, loaded.digest) not in self.seen:
                 compressed = self.compress(
@@ -1337,10 +1383,9 @@ class _PackWriter:
                 digest = hashlib.sha256()
                 while chunk := source.read(1024 * 1024):
                     digest.update(chunk)
-                    self.advance(0)
+                    self.advance(len(chunk), entry)
             if (entry.size, digest.digest()) in self.seen:
                 self.check_unchanged(entry, entry.size)
-                self.advance(entry.size)
                 return _LoadedFile(entry.size, digest.digest())
         digest = hashlib.sha256()
         size = 0
@@ -1352,7 +1397,7 @@ class _PackWriter:
                 if size > entry.size:
                     self.check_unchanged(entry, size)
                 digest.update(chunk)
-                self.advance(len(chunk))
+                self.advance(len(chunk), entry)
                 yield chunk
 
         with entry.source.open("rb") as source:
@@ -1378,8 +1423,7 @@ class _PackWriter:
                     wait((following, hashing))
                 hashing.result()
                 size += len(chunk)
-                if destination is not None:
-                    self.advance(len(chunk))
+                self.advance(len(chunk), entry)
                 self.report()
                 chunk = following.result()
         self.check_unchanged(entry, size)
@@ -1412,6 +1456,7 @@ class _PackWriter:
                     queued_bytes -= entry.size
                 position = self.store(entry, future.result() if future else None,
                                       destination, position, helpers)
+                self.finish(entry)
         finally:
             self.stopped.set()
             pool.shutdown(wait=True, cancel_futures=True)
@@ -1425,8 +1470,6 @@ class _PackWriter:
         written = False
         if loaded is None and self.sizes[entry.size] > 1:
             loaded = self.stream(entry, helpers)
-            if (loaded.size, loaded.digest) in self.seen:
-                self.advance(entry.size)
         if loaded is None:
             destination.write(bytes(start - position))
             loaded = self.stream(entry, helpers, destination)

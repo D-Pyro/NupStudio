@@ -418,6 +418,20 @@ class LookupUITests(unittest.TestCase):
         self.assertLess(len(reports), 1000)
         self.assertEqual(reports[-1], 100)
 
+    def test_unexpected_errors_are_reported_and_free_the_button(self):
+        window = self.window
+        for error, text in ((MemoryError(), "out of memory"), (RecursionError("deep"), "deep"),
+                            (KeyError(), "KeyError")):
+            def fail(progress, error=error):
+                raise error
+
+            with self.subTest(text), patch.object(QMessageBox, "critical") as shown:
+                window._run(window.pack_action, fail, {}, required_paths=())
+                wait_for(lambda: shown.called)
+                self.assertIn(text, shown.call_args.args[2])
+                self.assertTrue(window.pack_action.isEnabled())
+                window.worker.wait()
+
     def test_details_of_one_file_are_never_saved_into_another(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):
             root = Path(temp).resolve()

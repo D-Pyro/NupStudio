@@ -227,7 +227,7 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(title, "New" if step >= 4 else "Old")
                 if step < 4:
                     self.assertEqual(self.nup.read_bytes(), before)
-                core._edit_journal(self.nup).unlink(missing_ok=True)
+                self.assertEqual(self.names(), {"dump", "test.nup"})
         self.assertEqual(finished, 1)
 
     def test_write_error_during_an_edit_restores_the_archive(self):
@@ -346,6 +346,84 @@ class ContainerTests(unittest.TestCase):
         sync_folder.assert_called_once()
         core._sync_folder(self.root)
 
+    def test_base_with_only_numbered_programs_stays_whole(self):
+        files = {"base/program1/exefs/main": b"1", "base/program2/romfs/x": b"2",
+                 "base/control/control.nacp": nacp_bytes("Title", "Publisher", "1.0")}
+        dump = self.root / "programs"
+        for rel, data in files.items():
+            (dump / rel).parent.mkdir(parents=True, exist_ok=True)
+            (dump / rel).write_bytes(data)
+        self.assertEqual(core.inspect_folder(dump)["title"], "Title")
+        core.pack_folder(dump, self.nup)
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "Title")
+        core.extract_nup(self.nup, self.out)
+        self.assertEqual(self.extracted(), files)
+
+    def test_leftovers_of_an_edit_are_removed_but_not_those_of_a_running_one(self):
+        self.large_archive()
+        leftovers = (core._edit_journal(self.nup), core._partial_journal(self.nup))
+        for path in leftovers:
+            path.write_bytes(b"left over")
+        with self.nup.open("r+b") as archive, core._edit_lock(archive):
+            core.inspect_nup(self.nup)
+            self.assertTrue(all(path.exists() for path in leftovers))
+        core.inspect_nup(self.nup)
+        self.assertFalse(any(path.exists() for path in leftovers))
+        # They are never packed as part of a dump either.
+        output = self.root / "dump/base/romfs/game.nup"
+        for path in (core._edit_journal(output), core._partial_journal(output)):
+            path.write_bytes(b"left over")
+        core.pack_folder(self.root / "dump", output)
+        core.extract_nup(output, self.out)
+        self.assertEqual(self.extracted(), self.files)
+
+    def test_saved_edit_succeeds_if_its_journal_cannot_be_deleted(self):
+        self.large_archive()
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if ".nupstudio.journal" in path.name:
+                raise PermissionError("in use")
+            unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", refuse):
+            core.edit_metadata(self.nup, title="New")
+        self.assertEqual(core.inspect_nup(self.nup)["packages"][0]["metadata"]["title"], "New")
+        self.assertEqual(self.names(), {"dump", "test.nup"})
+
+    def test_archives_with_very_long_names_can_be_edited(self):
+        for name in ("n" * 237 + ".nup", "\u30bc" * 79 + ".nup"):  # up to 241 bytes or characters
+            with self.subTest(name[:3]), patch.object(core, "RESERVE_THRESHOLD", 1):
+                nup = self.root / name
+                core.pack_folder(self.root / "dump", nup)
+                core.edit_metadata(nup, title="New")
+                self.assertEqual(core.inspect_nup(nup)["packages"][0]["metadata"]["title"], "New")
+
+    def test_progress_counts_all_work_exactly_once(self):
+        self.add_varied_files()
+        report = core._PackWriter.report
+        for level in (0, 3):
+            for small in (0, 1 << 22):
+                seen = []
+
+                def record(writer):
+                    seen.append((writer.processed, writer.total))
+                    report(writer)
+
+                finish = core._PackWriter.finish
+
+                def finish_and_record(writer, entry):
+                    finish(writer, entry)
+                    seen.append((writer.processed, writer.total))
+
+                with self.subTest(level=level, small=small), \
+                        patch.object(core, "SMALL_FILE_SIZE", small), \
+                        patch.object(core._PackWriter, "report", record), \
+                        patch.object(core._PackWriter, "finish", finish_and_record):
+                    core.pack_folder(self.root / "dump", self.nup, compression_level=level)
+                    self.assertEqual([done for done, _ in seen], sorted(done for done, _ in seen))
+                    self.assertEqual(*seen[-1])
+
     def test_location_of_a_dump_does_not_change_its_package(self):
         identity = "0100000000001001"
         cases = {
@@ -448,9 +526,11 @@ class ContainerTests(unittest.TestCase):
         before = self.nup.read_bytes()
         core.verify_nup(self.nup)
         self.assertEqual(self.nup.read_bytes(), before)
+        self.assertFalse(journal.exists())
         # A damaged journal is not used either.
         self.nup.write_bytes(bytes(4) + before[4:])
-        journal.write_bytes(journal.read_bytes()[:-1] + b"x")
+        journal.write_bytes(b"NUPJ" + self.nup.stat().st_size.to_bytes(8, "little")
+                            + hashlib.sha256(previous).digest() + previous[:-1] + b"x")
         with self.assertRaises(core.NupError):
             core.verify_nup(self.nup)
         self.assertEqual(self.nup.read_bytes(), bytes(4) + before[4:])

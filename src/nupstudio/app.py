@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sys
-import struct
 import tempfile
 import time
 from pathlib import Path
@@ -28,8 +27,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-import zstandard
-
 from .core import (
     NupError,
     OperationCancelled,
@@ -78,7 +75,7 @@ class OperationWorker(QThread):
             result = self.operation(**self.arguments, progress=self._report)
         except OperationCancelled:
             self.cancelled.emit()
-        except (NupError, OSError, ValueError, struct.error, zstandard.ZstdError) as exc:
+        except Exception as exc:  # without a signal, the interface would wait forever
             self.failed.emit(error_text(exc))
         else:
             self.completed.emit(result)
@@ -98,7 +95,7 @@ class FolderInspectionWorker(QThread):
     def run(self) -> None:
         try:
             result = inspect_folder(self.source)
-        except (NupError, OSError, ValueError) as exc:
+        except Exception as exc:
             self.failed.emit(self.source, error_text(exc))
         else:
             self.result.emit(self.source, result)
