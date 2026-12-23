@@ -53,6 +53,16 @@ FIELD_LABELS = {
 }
 
 
+def release_regions(release: dict) -> str:
+    """Return every region of a release; "region" alone names only the primary one."""
+    regions = release.get("regions")
+    codes = [
+        entry["region"] for entry in regions
+        if isinstance(entry, dict) and isinstance(entry.get("region"), str) and entry["region"]
+    ] if isinstance(regions, list) else []
+    return ", ".join(dict.fromkeys(codes)) or release.get("region") or "unknown"
+
+
 def proposed_fields(release: dict, allowed: set[str]) -> tuple[dict[str, str], list[str]]:
     fields = {}
     notes = []
@@ -226,8 +236,8 @@ class LookupPanel(QWidget):
             self.results.addItem("Select a release…", None)
         for index, row in enumerate(releases):
             label = " | ".join(
-                str(row.get(key) or "unknown") for key in
-                ("title", "titleid", "region", "publisher", "serial")
+                release_regions(row) if key == "region" else str(row.get(key) or "unknown")
+                for key in ("title", "titleid", "region", "publisher", "serial")
             )
             self.results.addItem(label, index)
         self.status.setText(f"{len(releases)} release(s) found. Select one to review.")

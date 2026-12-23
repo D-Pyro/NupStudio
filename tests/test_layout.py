@@ -286,9 +286,7 @@ class LayoutTests(unittest.TestCase):
             packages[1].pointers = pointers
             archive = self.root.parent / (self.root.name + ".nup")
             self.addCleanup(archive.unlink, missing_ok=True)
-            with tempfile.TemporaryDirectory() as stage:
-                core._prepare_entries(packages, 0, None, Path(stage))
-                core._write_container(packages, archive)
+            core._pack_container(packages, archive)
             core.edit_metadata(archive, title="Renamed", package_index=1)
             toc = read_toc(archive)
             self.assertEqual(toc.files_below(toc.packages[1][3]), exefs)

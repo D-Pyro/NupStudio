@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from nupstudio import core, ns2db
-from nupstudio.app import MainWindow
+from nupstudio.app import MainWindow, OperationWorker
 from nupstudio.lookup import LookupPanel, ReviewDialog
 from test_core import nacp_bytes
 from test_layout import npdm, touch
@@ -78,6 +78,22 @@ class LookupUITests(unittest.TestCase):
             self.assertIn("enter title, publisher, and display version manually",
                           self.window.statusBar().currentMessage())
             self.assertEqual(self.window.pack_title.text(), "")
+
+    def test_results_show_every_region(self):
+        panel = self.window.pack_lookup
+        for regions, expected in (
+            ([{"region": "ASI", "publisher": "A"}, {"region": "USA", "publisher": None}], "ASI, USA"),
+            ([{"region": "JPN"}], "JPN"),
+            ([], "ASI"),
+            (None, "ASI"),
+            (["USA", {"region": 5}, {}], "ASI"),
+        ):
+            with self.subTest(regions=regions):
+                panel._show_results([{"title": "Game", "region": "ASI", "regions": regions}])
+                self.assertEqual(panel.results.itemText(0),
+                                 f"Game | unknown | {expected} | unknown | unknown")
+        panel._show_results([{"title": "Game"}])
+        self.assertEqual(panel.results.itemText(0), "Game | unknown | unknown | unknown | unknown")
 
     def test_multiple_results_require_selection_and_review_is_opt_in(self):
         panel = self.window.pack_lookup
@@ -385,6 +401,22 @@ class LookupUITests(unittest.TestCase):
         failed.assert_not_called()
         self.assertEqual(window.statusBar().currentMessage(), "Operation cancelled")
         self.assertTrue(window.verify_action.isEnabled())
+
+    def test_frequent_progress_reports_do_not_flood_the_interface(self):
+        reports = []
+
+        def operation(progress):
+            for _ in range(20000):
+                progress(10, "working")
+            progress(100, "done")
+
+        worker = OperationWorker(operation, {})
+        worker.progress.connect(lambda percent, _message: reports.append(percent))
+        worker.start()
+        worker.wait()
+        QApplication.processEvents()
+        self.assertLess(len(reports), 1000)
+        self.assertEqual(reports[-1], 100)
 
     def test_saving_keeps_the_edits_of_every_package(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(ns2db, "search", return_value=[]):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import struct
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -38,6 +39,7 @@ from .core import (
     inspect_nup,
     pack_folder,
     verify_nup,
+    error_text,
 )
 from .lookup import LookupPanel
 
@@ -53,6 +55,7 @@ class OperationWorker(QThread):
         self.operation = operation
         self.arguments = arguments
         self.cancel_requested = False
+        self._last_report = 0.0
 
     def cancel(self) -> None:
         self.cancel_requested = True
@@ -61,7 +64,11 @@ class OperationWorker(QThread):
         # At 100% the work is done, so finishing is both faster and what really happened.
         if self.cancel_requested and percent < 100:
             raise OperationCancelled("The operation was cancelled.")
-        self.progress.emit(percent, message)
+        # Reports can come thousands of times a second; a backlog of them would delay the interface.
+        now = time.monotonic()
+        if percent >= 100 or now - self._last_report >= 0.05:
+            self._last_report = now
+            self.progress.emit(percent, message)
 
     def run(self) -> None:
         try:
@@ -69,7 +76,7 @@ class OperationWorker(QThread):
         except OperationCancelled:
             self.cancelled.emit()
         except (NupError, OSError, ValueError, struct.error, zstandard.ZstdError) as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(error_text(exc))
         else:
             self.completed.emit(result)
 
@@ -89,7 +96,7 @@ class FolderInspectionWorker(QThread):
         try:
             result = inspect_folder(self.source)
         except (NupError, OSError, ValueError) as exc:
-            self.failed.emit(self.source, str(exc))
+            self.failed.emit(self.source, error_text(exc))
         else:
             self.result.emit(self.source, result)
 
@@ -432,7 +439,7 @@ class MainWindow(QMainWindow):
         try:
             details = inspect_nup(path)
         except (NupError, OSError) as exc:
-            self.extract_summary.setText(f"Package details unavailable: {exc}")
+            self.extract_summary.setText(f"Package details unavailable: {error_text(exc)}")
             return
         self._loaded_extract_source = path.strip()
         self.extract_summary.setText(self._format_package_summary(details["packages"]))
@@ -600,7 +607,7 @@ class MainWindow(QMainWindow):
         try:
             summary = inspect_nup(path)
         except (NupError, OSError) as exc:
-            self.edit_summary.setText(f"Could not read package: {exc}")
+            self.edit_summary.setText(f"Could not read package: {error_text(exc)}")
             self.edit_package.blockSignals(False)
             return
 

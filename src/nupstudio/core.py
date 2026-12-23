@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import struct
-import tempfile
+import threading
+from collections import Counter, deque
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -25,6 +28,13 @@ PACKAGE_SIZE = 64
 DIRECTORY_SIZE = 24
 FILE_SIZE = 80
 MAX_ZSTD_FILE_SIZE = 256 * 1024 * 1024
+SMALL_FILE_SIZE = 4 * 1024 * 1024
+COPY_CHUNK_SIZE = 4 * 1024 * 1024
+COMPRESS_STEP = 256 * 1024  # small, so that high levels stay responsive to cancelling
+MAX_QUEUED_BYTES = 512 * 1024 * 1024
+# Containers worth not copying again get room for metadata to grow, so edits can be made in place.
+RESERVE_THRESHOLD = 64 * 1024 * 1024
+METADATA_RESERVE = 256 * 1024
 TLV_NAMES = {3: "icon", 4: "version", 5: "title", 6: "publisher"}
 Progress = Callable[[int, str], None]
 
@@ -35,6 +45,32 @@ class NupError(Exception):
 
 class OperationCancelled(NupError):
     """Raised by a progress callback to stop the operation; unfinished output is removed."""
+
+
+def _full_path(path: str | Path) -> Path:
+    """Resolve a path so that it, and paths built from it, can have any length.
+
+    Windows otherwise limits paths to about 260 characters, and reports longer ones as missing.
+    """
+    full = os.path.abspath(path)
+    if os.name == "nt" and not full.startswith(("\\\\?\\", "\\\\.\\")):
+        full = ("\\\\?\\UNC\\" + full[2:]) if full.startswith("\\\\") else "\\\\?\\" + full
+    return Path(full).resolve()
+
+
+def _shown(text: object) -> str:
+    """Return a path, or a message holding paths, without the prefix that _full_path adds."""
+    result = str(text)
+    if os.name == "nt":
+        for slash in ("\\\\", "\\"):  # messages can hold escaped paths
+            prefix = f"{slash * 2}?{slash}"
+            result = result.replace(f"{prefix}UNC{slash}", slash * 2).replace(prefix, "")
+    return result
+
+
+def error_text(exc: BaseException) -> str:
+    """Return an error message for display."""
+    return _shown(exc)
 
 
 @dataclass
@@ -49,7 +85,6 @@ class Entry:
     offset: int = 0
     digest: bytes = b""
     codec: int = 0
-    staged: Path | None = None
     dir_id: int = -1
     source_offset: int = 0
 
@@ -74,6 +109,7 @@ class Container:
     path: Path
     packages: list[Package]
     file_size: int
+    blob_offset: int = 0
 
 
 def _progress(callback: Progress | None, percent: int, message: str) -> None:
@@ -304,13 +340,15 @@ def _find_packages(
     require_packable_files: bool = True,
     scanned_entries: dict[Path, list[Entry]] | None = None,
     output: Path | None = None,
+    progress: Progress | None = None,
 ) -> list[Path]:
     def is_packable(path: Path) -> bool:
         if not require_packable_files:
             return True
         if scanned_entries is None:
             return _has_packable_files(path)
-        entries = _scan_package(path, 0, skip_top=_excluded_names(path), output=output)
+        entries = _scan_package(path, 0, skip_top=_excluded_names(path), output=output,
+                                progress=progress)
         if any(not entry.is_dir for entry in entries):
             scanned_entries[path] = entries
             return True
@@ -532,7 +570,7 @@ def _layout_metadata(layout: EditionLayout) -> tuple[dict[str, str], Entry | Non
 
 def _is_previous_output(path: Path, output: Path) -> bool:
     """Whether a source file is an earlier archive (or its partial copy) at the output path."""
-    if path == _temporary_output(output):
+    if path in (_temporary_output(output), _edit_journal(output)):
         return True
     if path != output:
         return False
@@ -550,6 +588,10 @@ def _temporary_output(output: Path) -> Path:
     return output.with_name(output.name + ".nupstudio.tmp")
 
 
+def _edit_journal(archive: Path) -> Path:
+    return archive.with_name(archive.name + ".nupstudio.journal")
+
+
 def _metadata_groups(root: Path, packed: list[Entry] | None = None) -> list[list[Entry]]:
     """Metadata sources of one package: its packed files, then any legacy layer left out."""
     excluded = _excluded_names(root)
@@ -564,7 +606,8 @@ def _metadata_groups(root: Path, packed: list[Entry] | None = None) -> list[list
 
 def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
                   skip_top: frozenset[str] = frozenset(),
-                  output: Path | None = None) -> list[Entry]:
+                  output: Path | None = None,
+                  progress: Progress | None = None) -> list[Entry]:
     entries: list[Entry] = []
     dir_ids: dict[Path, int] = {root: root_dir}
     next_dir_id = root_dir + 1
@@ -572,10 +615,14 @@ def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
     def scan(directory: Path, relative: Path, depth: int = 1) -> None:
         nonlocal next_dir_id
         try:
-            children = sorted(directory.iterdir(), key=lambda item: item.name.encode("utf-8"))
+            with os.scandir(directory) as found:
+                children = sorted(found, key=lambda item: item.name.encode("utf-8"))
         except OSError as exc:
             raise NupError(f"Cannot read package folder {directory}: {exc}") from exc
+        holds_output = output is not None and directory == output.parent
         for child in children:
+            # Large dumps take a while to list, so this must be cancellable at every entry.
+            _progress(progress, 0, f"Scanning {child.name}")
             if child.name.casefold() == ".listing" or child.is_symlink():
                 continue
             if directory == root and child.name.casefold() in skip_top:
@@ -583,23 +630,25 @@ def _scan_package(root: Path, root_dir: int, max_depth: int | None = None,
             is_dir = child.is_dir()
             if not is_dir and not child.is_file():
                 continue
-            if output is not None and not is_dir and _is_previous_output(child, output):
+            path = directory / child.name
+            if holds_output and not is_dir and _is_previous_output(path, output):
                 continue
             rel = relative / child.name
             entry = Entry(child.name, dir_ids[directory], is_dir, rel.as_posix(),
-                          source=None if is_dir else child,
+                          source=None if is_dir else path,
                           dir_id=next_dir_id if is_dir else -1)
             if not is_dir:
                 try:
-                    entry.size = child.stat().st_size
+                    # Not child.stat(): Windows can cache an outdated size for hard links there.
+                    entry.size = path.stat().st_size
                 except OSError as exc:
-                    raise NupError(f"Cannot inspect file {child}: {exc}") from exc
+                    raise NupError(f"Cannot inspect file {path}: {exc}") from exc
             entries.append(entry)
             if is_dir:
-                dir_ids[child] = next_dir_id
+                dir_ids[path] = next_dir_id
                 next_dir_id += 1
                 if max_depth is None or depth < max_depth:
-                    scan(child, rel, depth + 1)
+                    scan(path, rel, depth + 1)
 
     scan(root, Path())
     return entries
@@ -615,9 +664,11 @@ def _make_build_packages(
     base_version: str = "",
     update_version: str = "",
     output: Path | None = None,
+    progress: Progress | None = None,
 ) -> list[Package]:
     scanned_entries: dict[Path, list[Entry]] = {}
-    roots = _find_packages(source, scanned_entries=scanned_entries, output=output)
+    roots = _find_packages(source, scanned_entries=scanned_entries, output=output,
+                           progress=progress)
     kinds = [_classify_package(root)[0] for root in roots]
     if base_version and 0 not in kinds:
         raise NupError("The base version cannot be set: there is no base package to pack.")
@@ -653,7 +704,7 @@ def _make_build_packages(
             title=title or nacp.get("title") or None,
             publisher=publisher or nacp.get("publisher") or None,
             version=display_version or nacp.get("version") or None,
-            icon_path=Path(icon_path) if icon_path else (
+            icon_path=_full_path(icon_path) if icon_path else (
                 selected_icon.source if selected_icon else None
             ),
             source_name=root.name,
@@ -673,7 +724,7 @@ def _make_build_packages(
 
 
 def inspect_folder(source: str | Path) -> dict[str, str]:
-    source_path = Path(source).resolve()
+    source_path = _full_path(source)
     roots = _find_packages(source_path, require_packable_files=False)
     base_root = next(
         (candidate for candidate in roots if _classify_package(candidate)[0] == 0),
@@ -722,77 +773,8 @@ def inspect_folder(source: str | Path) -> dict[str, str]:
     result["title"] = nacp.get("title", "")
     result["publisher"] = nacp.get("publisher", "")
     result["display_version"] = nacp.get("version", "")
-    result["icon_file"] = str(icon.source) if icon and icon.source else ""
+    result["icon_file"] = _shown(icon.source) if icon and icon.source else ""
     return result
-
-
-def _prepare_entries(packages: list[Package], compression_level: int,
-                     progress: Progress | None, temp_dir: Path) -> None:
-    all_files = [entry for package in packages for entry in package.entries if not entry.is_dir]
-    total = sum(max(entry.size, 1) for entry in all_files)
-    complete = 0
-    seen: dict[tuple[int, bytes], Entry] = {}
-    compressor = zstandard.ZstdCompressor(level=compression_level) if compression_level else None
-    for entry in all_files:
-        entry.digest = hashlib.sha256()
-        duplicate_key = None
-        if entry.source is None:
-            raise NupError("A package file has no source path.")
-        compress_entry = compressor is not None and entry.size < MAX_ZSTD_FILE_SIZE
-        with entry.source.open("rb") as source:
-            stage_path = temp_dir / f"extent-{len(seen)}.zst"
-            staged = stage_path.open("wb") if compress_entry else None
-            try:
-                writer = (
-                    compressor.stream_writer(staged, size=entry.size, closefd=False)
-                    if compress_entry and staged
-                    else None
-                )
-                digest = hashlib.sha256()
-                size = 0
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    size += len(chunk)
-                    if writer:
-                        writer.write(chunk)
-                    _progress(progress, min(5, (complete + size) * 5 // max(total, 1)),
-                              "Preparing package files")
-                if writer:
-                    writer.close()
-                if compress_entry and size != entry.size:
-                    raise NupError(f"Source file changed while preparing: {entry.rel}")
-            finally:
-                if staged:
-                    staged.close()
-            entry.size = size
-            entry.digest = digest.digest()
-        duplicate_key = (entry.size, entry.digest)
-        duplicate = seen.get(duplicate_key) if entry.size else None
-        if duplicate:
-            entry.codec = duplicate.codec
-            entry.stored = duplicate.stored
-            entry.offset = duplicate.offset
-            entry.staged = duplicate.staged
-            if compress_entry:
-                stage_path.unlink(missing_ok=True)
-        else:
-            compressed_size = stage_path.stat().st_size if compress_entry and entry.size else entry.size
-            if compress_entry and compressed_size < entry.size:
-                entry.codec = 1
-                entry.stored = compressed_size
-                entry.staged = stage_path
-            else:
-                entry.codec = 0
-                entry.stored = entry.size
-                if compress_entry:
-                    stage_path.unlink(missing_ok=True)
-            if entry.size:
-                seen[duplicate_key] = entry
-        complete += max(entry.size, 1)
-    _progress(progress, 5, "Prepared package files")
 
 
 def _nested_addon_romfs(package: Package) -> int | None:
@@ -979,25 +961,69 @@ def _build_toc(packages: list[Package]) -> bytes:
     return bytes(toc)
 
 
-def _write_container(
-    packages: list[Package],
-    output: Path,
-    source_archive: Path | None = None,
-    progress: Progress | None = None,
-) -> None:
+def _place_metadata(packages: list[Package], data_size: int = 0) -> int:
+    """Assign metadata offsets and return where file data starts.
+
+    The size of the table depends on names and counts only, so this works before any file is read.
+    Large containers, judged by ``data_size``, get spare room for later metadata edits.
+    """
     if not packages:
         raise NupError("No packages are available to write.")
     if len(packages) > 100_000:
         raise NupError("The container has too many packages.")
-    toc = _build_toc(packages)
-    metadata_pos = _align(HEADER_SIZE + len(toc), 8)
+    position = _align(HEADER_SIZE + len(_build_toc(packages)), 8)
     for package in packages:
-        package.meta_offset = metadata_pos if package.metadata else 0
-        metadata_pos += len(package.metadata)
-        metadata_pos = _align(metadata_pos, 8)
-    blob_offset = _align(metadata_pos, 16)
+        package.meta_offset = position if package.metadata else 0
+        position = _align(position + len(package.metadata), 8)
+    if data_size >= RESERVE_THRESHOLD:
+        position += METADATA_RESERVE
+    return _align(position, 16)
+
+
+def _write_tables(destination, packages: list[Package], blob_offset: int, file_size: int) -> None:
+    """Write everything that precedes the file data."""
+    toc = _build_toc(packages)
+    header = bytearray(HEADER_SIZE)
+    header[:4] = b"NUP\x01"
+    struct.pack_into("<HHQQ", header, 4, HEADER_SIZE, 1, HEADER_SIZE, len(toc))
+    header[24:56] = hashlib.sha256(toc).digest()
+    struct.pack_into("<QQII", header, 56, blob_offset, file_size, len(packages), 0)
+    uuid_data = b"".join(
+        struct.pack("<QI B", package.title_id, package.version, package.kind)
+        for package in packages
+    )
+    header[80:96] = hashlib.sha256(uuid_data).digest()[:16]
+    destination.seek(0)
+    destination.write(header)
+    destination.write(toc)
+    for package in packages:
+        if package.metadata:
+            destination.seek(package.meta_offset)
+            destination.write(package.metadata)
+
+
+def _replace_output(output: Path, write: Callable) -> None:
+    """Run ``write`` on a temporary file that replaces the output only on success."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _temporary_output(output)
+    try:
+        with temporary.open("wb", buffering=COPY_CHUNK_SIZE) as destination:
+            write(destination)
+        os.replace(temporary, output)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _rewrite_container(packages: list[Package], output: Path, source_archive: Path,
+                       progress: Progress | None = None) -> None:
+    """Write new tables for an existing container, copying its stored file data unchanged."""
+    data_size = sum({entry.source_offset: entry.stored for package in packages
+                     for entry in package.entries if not entry.is_dir}.values())
+    blob_offset = _place_metadata(packages, data_size)
     file_pos = blob_offset
     extents: dict[tuple[int, bytes, int, int], int] = {}
+    copies: list[Entry] = []
     for package in packages:
         for entry in package.entries:
             if entry.is_dir:
@@ -1012,77 +1038,94 @@ def _write_container(
                 entry.offset = _align(file_pos, 16)
                 file_pos = entry.offset + entry.stored
                 extents[key] = entry.offset
-    toc = _build_toc(packages)
-    header = bytearray(HEADER_SIZE)
-    header[:4] = b"NUP\x01"
-    struct.pack_into("<HHQQ", header, 4, HEADER_SIZE, 1, HEADER_SIZE, len(toc))
-    header[24:56] = hashlib.sha256(toc).digest()
-    struct.pack_into("<QQII", header, 56, blob_offset, file_pos, len(packages), 0)
-    uuid_data = b"".join(
-        struct.pack("<QI B", package.title_id, package.version, package.kind)
-        for package in packages
-    )
-    header[80:96] = hashlib.sha256(uuid_data).digest()[:16]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _temporary_output(output)
-    try:
-        with temporary.open("wb") as destination:
-            destination.write(header)
-            destination.write(toc)
-            destination.seek(_align(HEADER_SIZE + len(toc), 8))
-            for package in packages:
-                if package.metadata:
-                    destination.seek(package.meta_offset)
-                    destination.write(package.metadata)
-            total_work = sum(max(e.size, 1) for p in packages for e in p.entries
-                             if not e.is_dir)
-            completed_work = 0
-            written_extents: set[tuple[int, bytes, int, int]] = set()
-            input_archive = source_archive.open("rb") if source_archive else None
-            try:
-                for package in packages:
-                    for entry in package.entries:
-                        if entry.is_dir:
-                            continue
-                        work_size = max(entry.size, 1)
-                        if not entry.size:
-                            completed_work += work_size
-                            _progress(progress, 5 + completed_work * 95 // max(total_work, 1),
-                                      "Writing NUP container")
-                            continue
-                        key = (entry.size, entry.digest, entry.stored, entry.codec)
-                        if key in written_extents:
-                            completed_work += work_size
-                            _progress(progress, 5 + completed_work * 95 // max(total_work, 1),
-                                      "Writing NUP container")
-                            continue
-                        destination.seek(entry.offset)
+                copies.append(entry)
+    total = max(sum(entry.stored for entry in copies), 1)
 
-                        def update_progress(copied: int) -> None:
-                            logical = copied if entry.codec == 0 else copied * entry.size // entry.stored
-                            percent = 5 + (completed_work + logical) * 95 // max(total_work, 1)
-                            _progress(progress, percent, "Writing NUP container")
+    def write(destination) -> None:
+        completed = 0
+        with source_archive.open("rb") as archive:
+            destination.seek(blob_offset)
+            position = blob_offset
+            for entry in copies:
+                destination.write(bytes(entry.offset - position))
+                archive.seek(entry.source_offset)
+                _copy_exact(archive, destination, entry.stored, lambda copied: _progress(
+                    progress, (completed + copied) * 100 // total, "Writing NUP container"
+                ))
+                completed += entry.stored
+                position = entry.offset + entry.stored
+        _write_tables(destination, packages, blob_offset, file_pos)
+        destination.truncate(file_pos)
 
-                        if source_archive:
-                            input_archive.seek(entry.source_offset)
-                            _copy_exact(input_archive, destination, entry.stored, update_progress)
-                        elif entry.codec == 1 and entry.staged:
-                            with entry.staged.open("rb") as staged:
-                                _copy_exact(staged, destination, entry.stored, update_progress)
-                        elif entry.source:
-                            _copy_source_checked(entry, destination, update_progress)
-                        else:
-                            raise NupError(f"Missing file data for {entry.rel}.")
-                        written_extents.add(key)
-                        completed_work += work_size
-            finally:
-                if input_archive:
-                    input_archive.close()
-            destination.truncate(file_pos)
-        os.replace(temporary, output)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+    _replace_output(output, write)
+
+
+def _sync(file) -> None:
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def _write_head(archive, head: bytes) -> None:
+    """Replace the start of a container so that its magic is valid only once all of it is stored."""
+    for offset, data in ((0, bytes(4)), (4, head[4:]), (0, head[:4])):
+        archive.seek(offset)
+        archive.write(data)
+        _sync(archive)
+
+
+def _edit_in_place(container: Container, progress: Progress | None = None) -> bool:
+    """Rewrite only the tables and metadata of a container, if they fit before its file data.
+
+    The previous start of the file is kept in a journal until the new one is stored, so that an
+    interrupted edit is undone the next time the container is read.
+    """
+    if _place_metadata(container.packages) > container.blob_offset:
+        return False
+    buffer = io.BytesIO()
+    _write_tables(buffer, container.packages, container.blob_offset, container.file_size)
+    head = buffer.getvalue().ljust(container.blob_offset, b"\0")
+    _progress(progress, 0, "Saving metadata")
+    journal = _edit_journal(container.path)
+    partial = journal.with_name(journal.name + ".tmp")
+    with container.path.open("r+b") as archive:
+        previous = archive.read(container.blob_offset)
+        if len(previous) != container.blob_offset or previous[:4] != b"NUP\x01":
+            raise NupError("The NUP file changed while its metadata was being saved.")
+        try:
+            with partial.open("wb") as saved:
+                saved.write(b"NUPJ" + struct.pack("<Q", container.file_size)
+                            + hashlib.sha256(previous).digest() + previous)
+                _sync(saved)
+            os.replace(partial, journal)
+        except OSError:
+            partial.unlink(missing_ok=True)
+            raise
+        try:
+            _write_head(archive, head)
+        except OSError:
+            _write_head(archive, previous)  # if this fails too, the journal remains
+            journal.unlink(missing_ok=True)
+            raise
+    journal.unlink(missing_ok=True)
+    return True
+
+
+def _recover_interrupted_edit(path: Path) -> None:
+    """Undo an in-place edit that was cut off, for example by a power failure."""
+    journal = _edit_journal(path)
+    if not journal.is_file():
+        return
+    with path.open("rb") as archive:
+        if archive.read(4) != bytes(4):
+            return  # the edit had finished, or this is a different file
+    data = journal.read_bytes()
+    previous = data[44:]
+    if (data[:4] != b"NUPJ" or data[12:44] != hashlib.sha256(previous).digest()
+            or data[4:12] != struct.pack("<Q", path.stat().st_size)):
+        return
+    with path.open("r+b") as archive:
+        _write_head(archive, previous)
+    journal.unlink(missing_ok=True)
 
 
 def _copy_exact(source, destination, size: int,
@@ -1090,7 +1133,7 @@ def _copy_exact(source, destination, size: int,
     remaining = size
     copied = 0
     while remaining:
-        chunk = source.read(min(1024 * 1024, remaining))
+        chunk = source.read(min(COPY_CHUNK_SIZE, remaining))
         if not chunk:
             raise NupError("Unexpected end of package data.")
         destination.write(chunk)
@@ -1100,21 +1143,218 @@ def _copy_exact(source, destination, size: int,
             progress(copied)
 
 
-def _copy_source_checked(entry: Entry, destination,
-                         progress: Callable[[int], None] | None = None) -> None:
-    if not entry.source:
-        raise NupError(f"Missing source file for {entry.rel}.")
-    digest = hashlib.sha256()
-    size = 0
-    with entry.source.open("rb") as source:
-        while chunk := source.read(1024 * 1024):
-            destination.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
-            if progress:
-                progress(size)
-    if size != entry.size or digest.digest() != entry.digest:
-        raise NupError(f"Source file changed while packaging: {entry.rel}")
+@dataclass
+class _LoadedFile:
+    size: int
+    digest: bytes
+    codec: int = 0
+    data: bytes | None = None  # None: a duplicate, or too large to hold and stored raw
+
+
+class _PackWriter:
+    """Writes file data in one pass, reading, hashing, and compressing ahead on worker threads.
+
+    Results are written in entry order, so the output does not depend on thread timing.
+    """
+
+    def __init__(self, packages: list[Package], level: int, progress: Progress | None):
+        self.packages = packages
+        self.level = level
+        self.progress = progress
+        self.files = [entry for package in packages for entry in package.entries
+                      if not entry.is_dir]
+        self.total = max(sum(entry.size for entry in self.files), 1)
+        self.sizes = Counter(entry.size for entry in self.files)
+        self.seen: dict[tuple[int, bytes], Entry] = {}
+        self.processed = 0
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.local = threading.local()
+
+    def report(self) -> None:
+        _progress(self.progress, min(99, self.processed * 100 // self.total),
+                  "Writing NUP container")
+
+    def advance(self, size: int) -> None:
+        with self.lock:
+            self.processed += size
+        if self.stopped.is_set():
+            raise OperationCancelled("The operation was cancelled.")
+
+    def compresses(self, entry: Entry) -> bool:
+        return bool(self.level) and 0 < entry.size < MAX_ZSTD_FILE_SIZE
+
+    def compress(self, chunks: Iterable[bytes], size: int) -> bytes:
+        if not hasattr(self.local, "compressor"):  # compressors must not be shared by threads
+            self.local.compressor = zstandard.ZstdCompressor(level=self.level)
+        output = io.BytesIO()
+        writer = self.local.compressor.stream_writer(output, size=size, closefd=False)
+        for chunk in chunks:
+            self.advance(0)
+            writer.write(chunk)
+        writer.close()
+        return output.getvalue()
+
+    def load(self, entry: Entry) -> _LoadedFile:
+        """Worker thread: read, hash, and compress a file that is small or compressible."""
+        changed = NupError(f"Source file changed while packaging: {entry.rel}")
+        if entry.size <= SMALL_FILE_SIZE:
+            data = entry.source.read_bytes()
+            self.advance(entry.size)
+            loaded = _LoadedFile(len(data), hashlib.sha256(data).digest(), 0, data)
+            if self.compresses(entry):
+                if loaded.size != entry.size:
+                    raise changed
+                if (loaded.size, loaded.digest) not in self.seen:
+                    compressed = self.compress(
+                        (data[at:at + COMPRESS_STEP] for at in range(0, len(data), COMPRESS_STEP)),
+                        loaded.size,
+                    )
+                    if len(compressed) < loaded.size:
+                        loaded.codec, loaded.data = 1, compressed
+            return loaded
+
+        if self.sizes[entry.size] > 1:  # possibly a duplicate, which need not be compressed
+            with entry.source.open("rb") as source:
+                digest = hashlib.sha256()
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    self.advance(0)
+            if (entry.size, digest.digest()) in self.seen:
+                self.advance(entry.size)
+                return _LoadedFile(entry.size, digest.digest())
+        digest = hashlib.sha256()
+        size = 0
+
+        def chunks() -> Iterable[bytes]:
+            nonlocal size
+            while chunk := source.read(COMPRESS_STEP):
+                size += len(chunk)
+                if size > entry.size:
+                    raise changed
+                digest.update(chunk)
+                self.advance(len(chunk))
+                yield chunk
+
+        with entry.source.open("rb") as source:
+            compressed = self.compress(chunks(), entry.size)
+        if size != entry.size:
+            raise changed
+        if len(compressed) < size:
+            return _LoadedFile(size, digest.digest(), 1, compressed)
+        return _LoadedFile(size, digest.digest())
+
+    def stream(self, entry: Entry, helpers: ThreadPoolExecutor, destination=None) -> _LoadedFile:
+        """Hash a file, and copy it unless there is no destination, reading one chunk ahead."""
+        digest = hashlib.sha256()
+        size = 0
+        with entry.source.open("rb", buffering=0) as source:
+            chunk = source.read(COPY_CHUNK_SIZE)
+            while chunk:
+                following = helpers.submit(source.read, COPY_CHUNK_SIZE)
+                hashing = helpers.submit(digest.update, chunk)
+                try:
+                    if destination is not None:
+                        destination.write(chunk)
+                finally:
+                    wait((following, hashing))
+                hashing.result()
+                size += len(chunk)
+                if destination is not None:
+                    self.advance(len(chunk))
+                self.report()
+                chunk = following.result()
+        return _LoadedFile(size, digest.digest())
+
+    def write(self, destination, position: int) -> int:
+        """Write the data of all files from ``position`` on and return where it ends."""
+        workers = min(8, max(2, (os.cpu_count() or 2) - 1))
+        pool = ThreadPoolExecutor(workers, "nup-pack")
+        helpers = ThreadPoolExecutor(2, "nup-stream")
+        queue: deque[tuple[Entry, Future | None]] = deque()
+        queued_bytes = 0
+        upcoming = iter(self.files)
+        following = next(upcoming, None)
+        destination.seek(position)
+        try:
+            while queue or following is not None:
+                while following is not None and len(queue) < workers * 8 and (
+                        not queue or queued_bytes + following.size <= MAX_QUEUED_BYTES):
+                    ahead = following.size <= SMALL_FILE_SIZE or self.compresses(following)
+                    queue.append((following, pool.submit(self.load, following) if ahead else None))
+                    queued_bytes += following.size if ahead else 0
+                    following = next(upcoming, None)
+                entry, future = queue.popleft()
+                self.report()
+                if future is not None:
+                    while not future.done():
+                        wait((future,), timeout=0.05)
+                        self.report()
+                    queued_bytes -= entry.size
+                position = self.store(entry, future.result() if future else None,
+                                      destination, position, helpers)
+        finally:
+            self.stopped.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            helpers.shutdown(wait=True)
+        return position
+
+    def store(self, entry: Entry, loaded: _LoadedFile | None, destination, position: int,
+              helpers: ThreadPoolExecutor) -> int:
+        """Write one file at the next aligned position unless its content is already stored."""
+        start = _align(position, 16)
+        written = False
+        if loaded is None and self.sizes[entry.size] > 1:
+            loaded = self.stream(entry, helpers)
+            if (loaded.size, loaded.digest) in self.seen:
+                self.advance(entry.size)
+        if loaded is None:
+            destination.write(bytes(start - position))
+            loaded = self.stream(entry, helpers, destination)
+            written = True
+        entry.size, entry.digest, entry.codec = loaded.size, loaded.digest, loaded.codec
+        if not entry.size:
+            entry.stored = entry.offset = entry.codec = 0
+            if written:
+                destination.seek(position)
+            return position
+        duplicate = self.seen.get((entry.size, entry.digest))
+        if duplicate:
+            entry.codec, entry.stored = duplicate.codec, duplicate.stored
+            entry.offset = duplicate.offset
+            if written:
+                destination.seek(position)
+            return position
+        if not written:
+            destination.write(bytes(start - position))
+            if loaded.data is not None:
+                destination.write(loaded.data)
+            else:
+                copied = self.stream(entry, helpers, destination)
+                if (copied.size, copied.digest) != (entry.size, entry.digest):
+                    raise NupError(f"Source file changed while packaging: {entry.rel}")
+        entry.stored = entry.size if loaded.data is None else len(loaded.data)
+        entry.offset = start
+        self.seen[(entry.size, entry.digest)] = entry
+        return start + entry.stored
+
+
+def _pack_container(packages: list[Package], output: Path, level: int = 0,
+                    progress: Progress | None = None) -> None:
+    """Write a new container from source files."""
+    writer = _PackWriter(packages, level, progress)
+    for entry in writer.files:
+        if entry.source is None:
+            raise NupError("A package file has no source path.")
+        entry.digest = bytes(32)  # placeholder with the right size until the file is read
+    blob_offset = _place_metadata(packages, sum(entry.size for entry in writer.files))
+
+    def write(destination) -> None:
+        file_size = writer.write(destination, blob_offset)
+        _write_tables(destination, packages, blob_offset, file_size)
+        destination.truncate(file_size)
+
+    _replace_output(output, write)
 
 
 def pack_folder(
@@ -1133,23 +1373,22 @@ def pack_folder(
 ) -> None:
     if compression_level not in (0, 1, 3, 5, 10, 19):
         raise NupError("Choose raw or one of the supported Zstandard levels.")
-    source_path, output_path = Path(source).resolve(), Path(output).resolve()
+    source_path, output_path = _full_path(source), _full_path(output)
     packages = _make_build_packages(source_path, title_id, title, publisher,
                                     display_version, icon_path, base_version,
-                                    update_version, output_path)
+                                    update_version, output_path, progress)
     try:
         ensure_no_legacy_overwrite(packages)
     except LayoutError as exc:
         raise NupError(str(exc)) from exc
-    with tempfile.TemporaryDirectory(prefix="nupstudio-stage-") as temp_name:
-        _prepare_entries(packages, compression_level, progress, Path(temp_name))
-        _write_container(packages, output_path, progress=progress)
+    _pack_container(packages, output_path, compression_level, progress)
     _progress(progress, 100, "Package complete")
 
 
 def _read_container(path: str | Path) -> Container:
-    archive_path = Path(path).resolve()
+    archive_path = _full_path(path)
     try:
+        _recover_interrupted_edit(archive_path)
         size = archive_path.stat().st_size
         with archive_path.open("rb") as archive:
             header = archive.read(HEADER_SIZE)
@@ -1394,7 +1633,7 @@ def _read_container(path: str | Path) -> Container:
                     meta_start, meta_end = metadata_ranges[meta_index]
                     if first < meta_end and second > meta_start:
                         raise NupError("File extent overlaps package metadata.")
-            return Container(archive_path, packages, size)
+            return Container(archive_path, packages, size, blob_offset)
     except struct.error as exc:
         raise NupError("NUP file contains a malformed binary structure.") from exc
     except OSError as exc:
@@ -1419,7 +1658,7 @@ def inspect_nup(path: str | Path) -> dict:
             "original_bytes": sum(entry.size for entry in files),
             "stored_bytes": sum(entry.stored for entry in files),
         })
-    return {"path": str(container.path), "packages": summaries}
+    return {"path": _shown(container.path), "packages": summaries}
 
 
 def _output_root(output: Path, package: Package) -> Path:
@@ -1535,7 +1774,7 @@ class _ExtractionLog:
     def make_folder(self, folder: Path) -> None:
         missing = []
         current = folder
-        while not current.exists():
+        while not current.exists() and current != current.parent:
             missing.append(current)
             current = current.parent
         folder.mkdir(parents=True, exist_ok=True)
@@ -1578,7 +1817,7 @@ def extract_nup(path: str | Path, output: str | Path,
         selection = [(package, entries) for package, entries in selection if entries]
         if not selection:
             raise NupError(f"The selected packages have no {subtree} folder.")
-    destination = Path(output).resolve()
+    destination = _full_path(output)
     log = _ExtractionLog()
     total = sum(max(entry.size, 1) for _, entries in selection
                 for entry in entries if not entry.is_dir)
@@ -1649,7 +1888,7 @@ class _LimitedReader:
 def _update_metadata(old: bytes, *, title: str, publisher: str, version: str,
                      icon_path: str) -> bytes:
     values = _parse_metadata(old)
-    icon = Path(icon_path) if icon_path.strip() else None
+    icon = _full_path(icon_path) if icon_path.strip() else None
     additions = {
         5: title.encode("utf-8") if title else None,
         6: publisher.encode("utf-8") if publisher else None,
@@ -1714,14 +1953,16 @@ def edit_packages(path: str | Path, output: str | Path | None,
     container = _read_container(path)
     for package_index, values in edits.items():
         _edit_package(container, package_index, **values)
-    destination = Path(output).resolve() if output else container.path
+    destination = _full_path(output) if output else container.path
+    if destination == container.path and _edit_in_place(container, progress):
+        _progress(progress, 100, "Metadata saved")
+        return
     for existing_package in container.packages:
         for entry in existing_package.entries:
             if entry.is_dir:
                 continue
             entry.source_offset = entry.offset
-    _write_container(container.packages, destination, source_archive=container.path,
-                     progress=progress)
+    _rewrite_container(container.packages, destination, container.path, progress)
     _progress(progress, 100, "Metadata saved")
 
 
